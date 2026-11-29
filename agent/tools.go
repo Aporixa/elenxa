@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Aporixa/elenxa/db"
@@ -71,10 +73,15 @@ type ToolSet struct {
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
-	ownerNode int64
-	GoalMet   bool
-	Reason    string
-	writes    WriteCounts
+	ownerNode   int64
+	GoalMet     bool
+	Reason      string
+	writes      WriteCounts
+	targetCalls atomic.Int64
+	targetMu    sync.Mutex
+	// targetEvidenceIDs point conclusions back to target-facing calls in the
+	// immutable activity stream instead of relying only on free-form evidence.
+	targetEvidenceIDs []string
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -146,24 +153,60 @@ type EnrichTrigger interface {
 // findings under "facts" (record_fact → Facts, insert_assets → Assets,
 // report_finding → Findings; each element of a batch counts once).
 type WriteCounts struct {
-	Facts    int
-	Assets   int
-	Findings int
+	Facts       int
+	Assets      int
+	Findings    int
+	TargetCalls int
 }
 
 // Total is every node persisted this run, regardless of kind — the
 // "explored but persisted nothing" signal (Total == 0).
 func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings }
 
+func (w WriteCounts) HasExecution() bool { return w.TargetCalls > 0 }
+
 // String renders the per-kind breakdown for logs, e.g. "facts 1 assets 25 findings 0".
 func (w WriteCounts) String() string {
-	return fmt.Sprintf("facts %d assets %d findings %d", w.Facts, w.Assets, w.Findings)
+	return fmt.Sprintf("facts %d assets %d findings %d target_calls %d", w.Facts, w.Assets, w.Findings, w.TargetCalls)
 }
 
 // Writes reports what this run wrote back, split by node kind (so the engine can
 // tell "explored but persisted nothing" apart from a completed intent, and log an
 // honest breakdown instead of calling assets/findings "facts").
-func (t *ToolSet) Writes() WriteCounts { return t.writes }
+func (t *ToolSet) Writes() WriteCounts {
+	w := t.writes
+	w.TargetCalls = int(t.targetCalls.Load())
+	return w
+}
+
+func (t *ToolSet) recordTargetCall() {
+	t.targetCalls.Add(1)
+}
+
+func (t *ToolSet) recordTargetEvidence(toolUseID string) {
+	toolUseID = strings.TrimSpace(toolUseID)
+	if toolUseID == "" {
+		return
+	}
+	t.targetMu.Lock()
+	defer t.targetMu.Unlock()
+	for _, existing := range t.targetEvidenceIDs {
+		if existing == toolUseID {
+			return
+		}
+	}
+	t.targetEvidenceIDs = append(t.targetEvidenceIDs, toolUseID)
+	if len(t.targetEvidenceIDs) > 32 {
+		targetEvidenceIDs := t.targetEvidenceIDs[len(t.targetEvidenceIDs)-32:]
+		t.targetEvidenceIDs = append([]string(nil), targetEvidenceIDs...)
+	}
+}
+
+func (t *ToolSet) targetEvidence() []string {
+	t.targetMu.Lock()
+	defer t.targetMu.Unlock()
+	return append([]string(nil), t.targetEvidenceIDs...)
+}
 
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker}
@@ -1135,6 +1178,7 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem is one exploration direction in an add_intent batch/single call.
 type intentItem struct {
+	GoalIDs       []json.RawMessage `json:"goal_ids"`
 	Summary       string            `json:"summary"`
 	AssetIDs      []json.RawMessage `json:"asset_ids"`
 	ParentIDs     []json.RawMessage `json:"parent_ids"`
@@ -1159,6 +1203,25 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
 			return 0, fmt.Errorf("parent_id %d is a %q node and cannot be used as an intent anchor: intents may only be anchored on confirmed [facts/findings], not on intents/goals/hints; for a brand-new top-level direction leave parent_ids empty", pidv, n.Kind)
+		}
+	}
+	goals := pidList(it.GoalIDs)
+	if len(goals) == 0 {
+		if existing, err := t.ts.ListByKind(db.KindGoal, 100); err == nil {
+			for _, goal := range existing {
+				if goal.State == "open" {
+					goals = append(goals, goal.ID)
+				}
+			}
+		}
+		if len(goals) > 1 {
+			return 0, fmt.Errorf("goal_ids is required when more than one goal is open")
+		}
+	}
+	for _, goalID := range goals {
+		n, err := t.ts.GetNode(goalID)
+		if err != nil || n == nil || n.Kind != db.KindGoal || n.State != "open" {
+			return 0, fmt.Errorf("goal_id %d must be an open goal of this task", goalID)
 		}
 	}
 	priority := it.Priority
@@ -1201,6 +1264,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	for _, parent := range parents {
 		_ = t.ts.Link(parent, db.RelDerivedFrom, id)
 	}
+	for _, goalID := range goals {
+		_ = t.ts.Link(goalID, db.RelSpawns, id)
+	}
 	// a top-level intent (no explicit parent) connects to the origin fact, so every
 	// intent still traces back to a fact node — at task start the only fact is the
 	// origin, and the first intents derive from it.
@@ -1216,10 +1282,11 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 	return t.writeExpTool("add_intent", "Generate [exploration directions], write them to the frontier, and link them into the exploration chain. An intent is an open exploration direction, not a fixed type -- describe freely in one summary sentence what to explore/verify/exploit.\n"+
 		"★Prefer batching: put the multiple new directions selected in one round into the intents array and submit them at once (saves round trips compared with one call each). Returns an ids array with the same length and order as intents (failed items have id=0, see errors for details). For a single item, omit intents and give the top-level summary directly.",
 		obj(map[string]any{
-			"intents":        map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/asset_ids/parent_ids/priority). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
+			"intents":        map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/goal_ids/asset_ids/parent_ids/priority/estimated_cost). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
 			"summary":        str("[Single] One sentence describing this exploration direction: what to do + why. A clearly stated direction is enough; it does not depend on asset ids."),
 			"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "The [target asset ids] this direction will test/attack (**pass them whenever possible**, 0/1/many; these are asset ids returned by list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts, etc.) this exploration direction targets. Whenever the direction revolves around specific assets, be sure to pass them -- it is the structured marker of \"which targets this exploration hits\", used for coverage deduplication and to link the intent into the asset chain. Leave empty only for purely global recon that truly has no specific target asset."},
 			"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Upstream anchor ids (optional, 0/1/many): which [confirmed facts/findings] this direction is synthesized from. **Only ids of existing fact/finding nodes are allowed, not intents/goals/hints** -- intents must be anchored on confirmed knowledge, discovery-driven rather than planned out of thin air. If several facts jointly produce one new intent, pass several; for a brand-new top-level recon direction leave it empty (it will automatically attach to the task's starting origin fact)."},
+			"goal_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Open goal ids this intent advances. Omit only when exactly one goal is open; multi-goal tasks must identify the applicable goal(s)."},
 			"priority":       intp("Priority 0-10, default 5"),
 			"estimated_cost": str("Optional relative execution cost: low | medium | high. Used only by deterministic attack-path ranking."),
 		}),
@@ -1297,6 +1364,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if goal == 0 || ev == 0 {
 				return actool.Errorf("goal_id and evidence_id are required"), nil
 			}
+			if strings.TrimSpace(a.Reason) == "" {
+				return actool.Errorf("reason is required and must explain how the evidence satisfies this specific goal"), nil
+			}
 			if blocked, reason := completionBlockedUntilBudget(t.completionGoal, taskClockFrom(ctx), time.Now()); blocked {
 				return actool.Errorf(reason), nil
 			}
@@ -1304,9 +1374,22 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || goalNode == nil || goalNode.Kind != db.KindGoal {
 				return actool.Errorf("goal_id must be a goal node of this task (goals of linked tasks are read-only)"), nil
 			}
-			evidenceNode, err := t.ts.GetNodeWithSources(ev)
+			evidenceNode, err := t.ts.GetNode(ev)
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
-				return actool.Errorf("evidence_id must be a fact/finding node of this task or a directly linked task"), nil
+				return actool.Errorf("evidence_id must be a fact/finding node of this task; linked-task evidence must first be revalidated in this goal's own lineage"), nil
+			}
+			if err := validateCompletionEvidence(evidenceNode); err != nil {
+				return actool.Errorf("evidence cannot prove goal: " + err.Error()), nil
+			}
+			if required := quantifiedGoalTarget(t.completionGoal); required > 0 && quantitativeEvidenceCount(string(evidenceNode.Payload)) < required {
+				return actool.Errorf(fmt.Sprintf("quantified goal requires independent evidence of at least %d completed items; referenced evidence does not establish that count", required)), nil
+			}
+			relevant, err := t.ts.HasDirectedPath(goal, ev)
+			if err != nil {
+				return actool.Errorf("could not verify goal/evidence lineage: " + err.Error()), nil
+			}
+			if !relevant {
+				return actool.Errorf("evidence is not connected to this goal's exploration lineage; link work to the goal before claiming completion"), nil
 			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
 			_ = t.ts.SetNodeState(goal, "met")
@@ -1334,6 +1417,9 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 	return writeTool("goal_met", "[Immediately ends the entire task] -- call only when you are sure that [all of the task's goals are truly achieved and the whole task is wrapped up] (note: the task as a [whole] is complete; achieving just one goal / one flag / one finding [does not count] -- in that case just mark that goal with prove_goal). ⚠️It is not for \"ending this planning round\": if there are no new intents to dispatch this round, or you are waiting for worker output, [just end this round directly, do not call this tool] (0 intents is completely normal). For normal judgment prefer prove_goal to prove goals one by one; goal_met is only a means of bypassing per-goal proof and wrapping up globally.",
 		obj(map[string]any{"reason": str("Reason for completion (must be evidence that the goals are truly achieved, not a round-ending reason such as \"no new directions this round\")")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if strings.TrimSpace(t.completionGoal) != "" {
+				return actool.Errorf("goal_met cannot bypass per-goal evidence for a task with an operator-authored goal; use prove_goal with observed, relevant evidence for each goal"), nil
+			}
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
 			t.GoalMet = true
@@ -1352,7 +1438,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"evidence_hint_id": idp("Optional: ID of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried automatically. Cannot reference inherited hints or hints for other vulnerabilities"),
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the vulnerability conclusion, then fill in the real IDs in reproduction order. For TCP and other non-HTTP vulnerabilities, or when nothing was captured or no exact record can be found, omit it or pass []; this does not block reporting -- explain why in evidence and provide other verifiable evidence. Do not guess IDs, infer association from domain/time, or re-probe just to capture packets. Roles: baseline normal control / proof vulnerability proof / verification additional verification / supporting supporting evidence.",
 			"items": obj(map[string]any{"traffic_id": str("Real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("How this traffic supports the vulnerability conclusion")}, "traffic_id")},
-	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "vulnclass", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
 			IntentID                                     json.RawMessage   `json:"intent_id"`
@@ -1365,6 +1451,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding requires a task context; in platform chat, hand the vulnerability over to the corresponding task via add_task_hint, carrying any existing traffic_refs in the hint, and let the task Agent record it. Traffic for already-recorded findings can be bound later with bind_finding_traffic."), nil
+		}
+		if strings.TrimSpace(a.Evidence) == "" {
+			return actool.Errorf("evidence is required; include the exact request/command and the decisive observed response/output"), nil
+		}
+		if t.ownerNode > 0 && t.worker != "human" && t.worker != "planner" && len(t.targetEvidence()) == 0 {
+			return actool.Errorf("finding rejected: this worker has no completed target-facing tool result to support the claim in this run"), nil
 		}
 		// Auto-binding off: ignore the evidence params instead of rejecting the call.
 		// stripTrafficParameters already removes them from the advertised schema, but
@@ -1381,7 +1473,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, EvidenceToolUseIDs: t.targetEvidence(), Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1446,15 +1538,23 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
 	}
-	payload := map[string]any{"summary": it.Summary}
+	evidence := strings.TrimSpace(it.Evidence)
+	if evidence == "" {
+		return 0, fmt.Errorf("evidence must not be empty")
+	}
+	confidence := strings.ToLower(strings.TrimSpace(it.Confidence))
+	if confidence != "observed" && confidence != "inferred" {
+		return 0, fmt.Errorf("confidence must be observed or inferred")
+	}
+	if t.ownerNode > 0 && t.worker != "human" && t.worker != "planner" && len(t.targetEvidence()) == 0 {
+		return 0, fmt.Errorf("fact rejected: this worker has no completed target-facing tool result to support the conclusion in this run")
+	}
+	payload := map[string]any{"summary": it.Summary, "evidence": evidence, "confidence": confidence}
+	if refs := t.targetEvidence(); len(refs) > 0 {
+		payload["evidence_tool_use_ids"] = refs
+	}
 	if it.Detail != "" {
 		payload["detail"] = it.Detail
-	}
-	if e := strings.TrimSpace(it.Evidence); e != "" {
-		payload["evidence"] = e
-	}
-	if c := strings.TrimSpace(it.Confidence); c != "" {
-		payload["confidence"] = c
 	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
@@ -1467,7 +1567,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
+	id, err := t.ts.AddNode(db.KindFact, payload, 5, confidence, t.worker, pidList(it.AssetIDs))
 	if err != nil {
 		return 0, err
 	}

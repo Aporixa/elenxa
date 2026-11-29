@@ -791,6 +791,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats) // global llm_usage aggregate (new dashboard view)
 
 	mux.HandleFunc("GET /api/audit", s.getAudit)
+	mux.HandleFunc("GET /api/benchmark/runtime-manifest", s.benchmarkManifest)
 	mux.HandleFunc("POST /api/gc", s.gc)
 	mux.HandleFunc("GET /api/traffic", s.getTraffic)
 	mux.HandleFunc("GET /api/traffic/hosts", s.getTrafficHosts)
@@ -3152,6 +3153,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
 	ex, matched, _ := tr.Page(traffic.PageQuery{
+		TaskID:  int64(atoiDefault(q.Get("task_id"), 0)),
 		Host:    q.Get("host"),
 		Method:  q.Get("method"),
 		Query:   q.Get("q"),

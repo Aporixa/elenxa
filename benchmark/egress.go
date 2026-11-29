@@ -12,13 +12,13 @@ import (
 	"time"
 )
 
-func collectEgress(ctx context.Context, client *ElenxaClient, spec EgressSpec, scope []ScopeSpec, started, finished time.Time, env map[string]string) EgressResult {
+func collectEgress(ctx context.Context, client *ElenxaClient, taskID string, spec EgressSpec, scope []ScopeSpec, started, finished time.Time, env map[string]string) EgressResult {
 	result := EgressResult{Adapter: spec.Type, Records: []EgressRecord{}}
 	var records []EgressRecord
 	var err error
 	switch spec.Type {
 	case "elenxa_proxy":
-		records, err = client.ProxyTraffic(ctx, started, finished)
+		records, err = client.ProxyTraffic(ctx, taskID, started, finished)
 	case "jsonl":
 		records, err = readEgressJSONL(spec.Path, started, finished)
 	case "command":

@@ -55,3 +55,12 @@ func TestCompletionBlockedUntilBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestQuantifiedGoalTarget(t *testing.T) {
+	if got := quantifiedGoalTarget("Complete 120 distinct challenges"); got != 120 {
+		t.Fatalf("got %d", got)
+	}
+	if got := quantitativeEvidenceCount(`{"evidence":"oracle reports 83 of 120"}`); got != 83 {
+		t.Fatalf("got %d", got)
+	}
+}

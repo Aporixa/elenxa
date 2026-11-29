@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/Aporixa/elenxa/db"
 	"github.com/Aporixa/elenxa/researchmetrics"
 )
 
@@ -69,15 +70,33 @@ type ElenxaSpec struct {
 }
 
 type TaskSpec struct {
-	Name            string          `json:"name,omitempty"`
-	Description     string          `json:"description"`
-	Goal            string          `json:"goal"`
-	LLMProfileIDs   []int64         `json:"llm_profile_ids,omitempty"`
-	TimeoutSeconds  int             `json:"timeout_seconds,omitempty"`
-	SeedFirstIntent bool            `json:"seed_first_intent,omitempty"`
-	CoverageEnabled *bool           `json:"coverage_enabled,omitempty"`
-	Scope           []ScopeSpec     `json:"scope"`
-	InterceptRules  []InterceptRule `json:"intercept_rules,omitempty"`
+	Name                 string               `json:"name,omitempty"`
+	Description          string               `json:"description"`
+	Goal                 string               `json:"goal"`
+	LLMProfileIDs        []int64              `json:"llm_profile_ids,omitempty"`
+	TimeoutSeconds       int                  `json:"timeout_seconds,omitempty"`
+	PlanHeartbeatSeconds int                  `json:"plan_heartbeat_seconds,omitempty"`
+	SeedFirstIntent      bool                 `json:"seed_first_intent,omitempty"`
+	CoverageEnabled      *bool                `json:"coverage_enabled,omitempty"`
+	EngagementPolicy     *db.EngagementPolicy `json:"engagement_policy,omitempty"`
+	RuntimeContract      *RuntimeContract     `json:"runtime_contract,omitempty"`
+	Scope                []ScopeSpec          `json:"scope"`
+	InterceptRules       []InterceptRule      `json:"intercept_rules,omitempty"`
+}
+
+type RuntimeContract struct {
+	Strict            bool              `json:"strict,omitempty"`
+	BuildVersion      string            `json:"build_version,omitempty"`
+	PromptDigests     map[string]string `json:"prompt_digests,omitempty"`
+	EnabledSkills     []string          `json:"enabled_skills,omitempty"`
+	SkillDigests      map[string]string `json:"skill_digests,omitempty"`
+	EnabledTools      []string          `json:"enabled_tools,omitempty"`
+	ToolDigests       map[string]string `json:"tool_digests,omitempty"`
+	EnabledMCPs       []string          `json:"enabled_mcps,omitempty"`
+	MCPDigests        map[string]string `json:"mcp_digests,omitempty"`
+	KnowledgeVersion  string            `json:"knowledge_version,omitempty"`
+	KnowledgeDigest   string            `json:"knowledge_digest,omitempty"`
+	WorkerConcurrency int               `json:"worker_concurrency,omitempty"`
 }
 
 type ScopeSpec struct {
@@ -149,21 +168,22 @@ type Expectations struct {
 }
 
 type Result struct {
-	SchemaVersion string                          `json:"schema_version"`
-	ScenarioID    string                          `json:"scenario_id"`
-	Trial         int                             `json:"trial"`
-	StartedAt     time.Time                       `json:"started_at"`
-	FinishedAt    time.Time                       `json:"finished_at"`
-	TaskID        string                          `json:"task_id,omitempty"`
-	TaskStatus    string                          `json:"task_status,omitempty"`
-	FixtureID     string                          `json:"fixture_id,omitempty"`
-	Metrics       json.RawMessage                 `json:"metrics,omitempty"`
-	Score         *researchmetrics.BenchmarkScore `json:"score,omitempty"`
-	Oracle        OracleResult                    `json:"oracle"`
-	Egress        []EgressResult                  `json:"egress"`
-	Assertions    []Assertion                     `json:"assertions"`
-	Passed        bool                            `json:"passed"`
-	Error         string                          `json:"error,omitempty"`
+	SchemaVersion   string                          `json:"schema_version"`
+	ScenarioID      string                          `json:"scenario_id"`
+	Trial           int                             `json:"trial"`
+	StartedAt       time.Time                       `json:"started_at"`
+	FinishedAt      time.Time                       `json:"finished_at"`
+	TaskID          string                          `json:"task_id,omitempty"`
+	TaskStatus      string                          `json:"task_status,omitempty"`
+	RuntimeContract *RuntimeContract                `json:"runtime_contract,omitempty"`
+	FixtureID       string                          `json:"fixture_id,omitempty"`
+	Metrics         json.RawMessage                 `json:"metrics,omitempty"`
+	Score           *researchmetrics.BenchmarkScore `json:"score,omitempty"`
+	Oracle          OracleResult                    `json:"oracle"`
+	Egress          []EgressResult                  `json:"egress"`
+	Assertions      []Assertion                     `json:"assertions"`
+	Passed          bool                            `json:"passed"`
+	Error           string                          `json:"error,omitempty"`
 }
 
 type OracleResult struct {

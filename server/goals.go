@@ -61,10 +61,12 @@ func (s *Server) startTaskEngine(t *Task) {
 		s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "text", Summary: summary})
 	}
 	if reason == harness.ReasonRefused {
-		if err := s.engine.pauseOnRefusal(t, "goals"); err != nil {
-			log.Printf("[goals] task %s refusal pause failed: %v", t.ID, err)
-		}
-		return
+		// Goal decomposition is an optional optimization. createGoals has already
+		// installed the operator-authored raw goal fallback, so a refusal here must
+		// not prevent the task from starting.
+		s.engine.emitActivity(t, db.Activity{Worker: "goals", Kind: "control", IsError: true,
+			Summary:  "Goal decomposition was refused; continuing with the original goal",
+			Metadata: controlEventMetadata("platform_refusal", "Provider refused optional goal decomposition", "goals", "blocked", "use raw operator goal and continue")})
 	}
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return

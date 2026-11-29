@@ -251,14 +251,15 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	// migration in server enables the worker/main agent without repeatedly
 	// overriding later operator changes.
 	//
-	// Seed the built-in browser MCP once — DISABLED by default, no proxy by default.
+	// Seed the bundled browser MCP enabled. Its tools remain skill-gated and are
+	// connected only when a routed/invoked browser procedure unlocks them.
 	// It is the bundled stdio binary /app/elenxa-browser-mcp (no npx / network fetch).
 	// The traffic-capture toggle injects/strips --proxy-server / --proxy-ca at runtime
 	// (server.Manager.syncBrowserMCPProxy). Insert only if absent so we never clobber
 	// user edits (args/env/enabled/visibility) on restart.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('browser', 'stdio', '/app/elenxa-browser-mcp', $1, '{}', false)
+VALUES ('browser', 'stdio', '/app/elenxa-browser-mcp', $1, '{}', true)
 ON CONFLICT (name) DO NOTHING`,
 		browserMCPDefaultArgs); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)

@@ -389,7 +389,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// through Bash (grep/find), narrowing the tool surface and reducing low-value calls. The other
 	// SDK default tools (Read/Write/Edit/LS/Bash/Sleep) are as usual.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, IntentSummary: workerIntentSummary(intent)})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 	tools = applyEngagementPolicy(tools, w.engagementPolicy, w.policyEvent)
@@ -411,6 +411,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	sysBody += engagementPrompt(w.engagementPolicy)
+	if def.RoutedSkillGuidance != "" {
+		sysBody += "\n\n[Automatically routed procedures]\nThese procedures were selected deterministically from the assigned intent. Their SKILL.md instructions are already loaded, so do not invoke the Skill tool for them again. Read a linked reference or script only when the assigned work needs that supporting detail.\n" + def.RoutedSkillGuidance
+	}
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt; the worker strictly follows them
 	}
@@ -497,6 +500,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	intentID := intent.ID
 	emitWrap := func(r db.Activity) {
+		if isTargetFacingTool(r.Tool) {
+			switch r.Kind {
+			case "tool_use":
+				tsx.recordTargetCall()
+			case "tool_result":
+				tsx.recordTargetEvidence(r.ToolUseID)
+			}
+		}
 		if emit != nil {
 			r.NodeID, r.Worker = &intentID, name
 			emit(r)

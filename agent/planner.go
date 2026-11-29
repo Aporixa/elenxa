@@ -347,6 +347,7 @@ Task goal: {{.Goal}}
 
 5. **Submit**: use add_intent [once] to batch-submit the filtered new directions (intents array, at most the 4 highest-value ones; don't call it repeatedly one at a time):
    - **summary**: one natural-language sentence describing the direction (full address of the test target + what to do + why), without forcing a fixed category; deduplication mainly relies on comparing it with existing intents.
+   - **goal_ids**: ids of the open goals this direction advances. Pass them explicitly whenever more than one goal is open; omit only when the task has exactly one open goal.
    - **asset_ids**: ids of the target assets this direction will test/attack (pass them whenever possible, 0/1/many, from list_assets): whenever the direction revolves around concrete assets (site/interface/parameter/host) you must pass them, used for coverage deduplication and linking into the asset chain; pass all of them if it spans multiple assets; leave empty only for purely global recon with no concrete asset.
    - **parent_ids**: which upstream nodes this direction was synthesized from (optional, 0/1/many): pass all of them if multiple facts combine into one intent, also pass the id if it derives from an upstream intent/finding; leave empty for top-level brand-new directions.
 

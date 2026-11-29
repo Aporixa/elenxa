@@ -7,6 +7,9 @@ description: Use when validating scanner output, suspected findings, exploit res
 
 Turn a lead into a reproducible conclusion with a matched control and an independent observation.
 
+Use [references/evidence-contract.md](references/evidence-contract.md) for the
+minimum proof required for common claim types.
+
 ## Verify the claim
 
 1. State the smallest factual claim being evaluated.

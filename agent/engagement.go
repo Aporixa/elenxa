@@ -21,7 +21,7 @@ type engagementTool struct {
 	onEvent func(action, detail string)
 }
 
-var scannerCommand = regexp.MustCompile(`(?i)(?:^|[;&|]\s*|\bsudo\s+)(nmap|masscan|ffuf|gobuster|feroxbuster|nuclei|sqlmap|nikto|dirsearch|wfuzz)\b`)
+var scannerCommand = regexp.MustCompile(`(?i)(?:^|[;&|]\s*|\b(?:sudo|timeout|env)\s+(?:\S+\s+)*)(?:\S*/)?(nmap|masscan|ffuf|gobuster|feroxbuster|nuclei|sqlmap|nikto|dirsearch|wfuzz)\b`)
 
 func applyEngagementPolicy(tools []actool.CoreTool, policy db.EngagementPolicy, onEvent func(string, string)) []actool.CoreTool {
 	if policy.ScannerMaxRate <= 0 && policy.ScannerMaxConcurrency <= 0 {
@@ -29,7 +29,7 @@ func applyEngagementPolicy(tools []actool.CoreTool, policy db.EngagementPolicy, 
 	}
 	out := append([]actool.CoreTool(nil), tools...)
 	for i, tool := range out {
-		if tool.Name() == "Bash" || tool.Name() == "shell_open" {
+		if tool.Name() == "Bash" || tool.Name() == "shell_open" || tool.Name() == "shell_send" {
 			out[i] = &engagementTool{CoreTool: tool, policy: policy, onEvent: onEvent}
 		}
 	}
@@ -43,16 +43,24 @@ func (t *engagementTool) CheckPermissions(ctx context.Context, input json.RawMes
 func (t *engagementTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	var args struct {
 		Command string `json:"command"`
+		Chars   string `json:"chars"`
 	}
-	if json.Unmarshal(input, &args) != nil || strings.TrimSpace(args.Command) == "" {
+	if json.Unmarshal(input, &args) != nil {
 		return t.CoreTool.Call(ctx, input, tc)
 	}
-	m := scannerCommand.FindStringSubmatch(args.Command)
+	command := strings.TrimSpace(args.Command)
+	if command == "" {
+		command = strings.TrimSpace(args.Chars)
+	}
+	if command == "" {
+		return t.CoreTool.Call(ctx, input, tc)
+	}
+	m := scannerCommand.FindStringSubmatch(command)
 	if len(m) < 2 {
 		return t.CoreTool.Call(ctx, input, tc)
 	}
 	tool := strings.ToLower(m[1])
-	missing := scannerLimitGuidance(tool, args.Command, t.policy)
+	missing := scannerLimitGuidance(tool, command, t.policy)
 	if missing == "" {
 		return t.CoreTool.Call(ctx, input, tc)
 	}
@@ -118,27 +126,69 @@ func commandFlagInt(command, flag string) (int, bool) {
 }
 
 func scannerFlags(tool string, p db.EngagementPolicy) string {
+	var flags []string
 	switch tool {
 	case "nmap":
-		return fmt.Sprintf("--max-rate %d --max-parallelism %d", p.ScannerMaxRate, p.ScannerMaxConcurrency)
+		if p.ScannerMaxRate > 0 {
+			flags = append(flags, fmt.Sprintf("--max-rate %d", p.ScannerMaxRate))
+		}
+		if p.ScannerMaxConcurrency > 0 {
+			flags = append(flags, fmt.Sprintf("--max-parallelism %d", p.ScannerMaxConcurrency))
+		}
 	case "masscan":
-		return fmt.Sprintf("--rate %d", p.ScannerMaxRate)
+		if p.ScannerMaxRate > 0 {
+			flags = append(flags, fmt.Sprintf("--rate %d", p.ScannerMaxRate))
+		}
 	case "ffuf":
-		return fmt.Sprintf("-rate %d -t %d", p.ScannerMaxRate, p.ScannerMaxConcurrency)
+		if p.ScannerMaxRate > 0 {
+			flags = append(flags, fmt.Sprintf("-rate %d", p.ScannerMaxRate))
+		}
+		if p.ScannerMaxConcurrency > 0 {
+			flags = append(flags, fmt.Sprintf("-t %d", p.ScannerMaxConcurrency))
+		}
 	case "nuclei":
-		return fmt.Sprintf("-rl %d -c %d", p.ScannerMaxRate, p.ScannerMaxConcurrency)
+		if p.ScannerMaxRate > 0 {
+			flags = append(flags, fmt.Sprintf("-rl %d", p.ScannerMaxRate))
+		}
+		if p.ScannerMaxConcurrency > 0 {
+			flags = append(flags, fmt.Sprintf("-c %d", p.ScannerMaxConcurrency))
+		}
 	case "feroxbuster":
-		return fmt.Sprintf("--rate-limit %d --threads %d", p.ScannerMaxRate, p.ScannerMaxConcurrency)
+		if p.ScannerMaxRate > 0 {
+			flags = append(flags, fmt.Sprintf("--rate-limit %d", p.ScannerMaxRate))
+		}
+		if p.ScannerMaxConcurrency > 0 {
+			flags = append(flags, fmt.Sprintf("--threads %d", p.ScannerMaxConcurrency))
+		}
 	case "gobuster", "sqlmap", "dirsearch", "wfuzz":
-		return fmt.Sprintf("--threads %d (and use the tool's delay option to stay at or below %d requests/second)", p.ScannerMaxConcurrency, p.ScannerMaxRate)
+		if p.ScannerMaxConcurrency > 0 {
+			flags = append(flags, fmt.Sprintf("--threads %d", p.ScannerMaxConcurrency))
+		}
+		if p.ScannerMaxRate > 0 {
+			flags = append(flags, fmt.Sprintf("use the tool's delay option to stay at or below %d requests/second", p.ScannerMaxRate))
+		}
 	default:
 		return "a bounded-rate equivalent or use a different bounded tool"
 	}
+	if len(flags) == 0 {
+		return "the configured bounded-rate equivalent"
+	}
+	return strings.Join(flags, " ")
 }
 
 func engagementPrompt(p db.EngagementPolicy) string {
 	if p.Profile == "" {
 		p = db.DefaultEngagementPolicy()
 	}
-	return fmt.Sprintf("\n\n[Engagement traffic policy]\nProfile: %s. HTTP rate: %.2f requests/second; burst: %d; per-host concurrency: %d; total request cap: %d. Scanner maximum rate: %d; scanner maximum concurrency: %d. User-Agent mode: %s. These controls are enforced by the proxy and shell-tool middleware. Do not attempt to bypass them.", p.Profile, p.HTTPRequestsPerSecond, p.HTTPBurst, p.HTTPMaxConcurrentPerHost, p.HTTPMaxRequests, p.ScannerMaxRate, p.ScannerMaxConcurrency, p.UserAgentMode)
+	limit := func(value int) string {
+		if value <= 0 {
+			return "unlimited"
+		}
+		return fmt.Sprint(value)
+	}
+	rate := "unlimited"
+	if p.HTTPRequestsPerSecond > 0 {
+		rate = fmt.Sprintf("%.2f requests/second", p.HTTPRequestsPerSecond)
+	}
+	return fmt.Sprintf("\n\n[Engagement traffic policy]\nProfile: %s. HTTP rate: %s; burst: %s; per-host concurrency: %s; total request cap: %s. Scanner maximum rate: %s; scanner maximum concurrency: %s. User-Agent mode: %s. A value shown as unlimited imposes no application-level restriction and permits normal authorized dynamic testing. Active controls are enforced by the proxy and shell-tool middleware; do not bypass active limits.", p.Profile, rate, limit(p.HTTPBurst), limit(p.HTTPMaxConcurrentPerHost), limit(p.HTTPMaxRequests), limit(p.ScannerMaxRate), limit(p.ScannerMaxConcurrency), p.UserAgentMode)
 }

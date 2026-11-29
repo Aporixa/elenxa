@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
   content_type TEXT,
   req_len      INTEGER,
   resp_len     INTEGER,
+  task_id      INTEGER NOT NULL DEFAULT 0,
   path         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
@@ -185,6 +186,7 @@ type Traffic struct {
 	policyState  map[string]*policyRuntime
 	proxyClients map[string]int64
 	flowSlots    map[string]string
+	flowTasks    map[string]int64
 }
 
 type policyRuntime struct {
@@ -223,7 +225,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: indexDB, closed: make(chan struct{}), policies: make(map[int64]db.EngagementPolicy), policyState: make(map[string]*policyRuntime), proxyClients: make(map[string]int64), flowSlots: make(map[string]string)}
+	t := &Traffic{dir: dir, addr: addr, db: indexDB, closed: make(chan struct{}), policies: make(map[int64]db.EngagementPolicy), policyState: make(map[string]*policyRuntime), proxyClients: make(map[string]int64), flowSlots: make(map[string]string), flowTasks: make(map[string]int64)}
 	if err := t.initIndex(); err != nil {
 		indexDB.Close()
 		return nil, err
@@ -334,6 +336,18 @@ func (t *Traffic) initIndex() error {
 		log.Printf("[traffic] index database does not have incremental reclaim enabled (auto_vacuum=%d): deleting traffic will not shrink index.sqlite; a storage compaction must be run once to convert it", mode)
 	}
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
+		return err
+	}
+	var hasTaskID int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('exchanges') WHERE name='task_id'`).Scan(&hasTaskID); err != nil {
+		return err
+	}
+	if hasTaskID == 0 {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE exchanges ADD COLUMN task_id INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_ex_task_ts ON exchanges(task_id, ts)`); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
@@ -536,6 +550,7 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 	s.t.policyMu.Lock()
 	s.t.flowSlots[f.Id.String()] = key
+	s.t.flowTasks[f.Id.String()] = taskID
 	s.t.policyMu.Unlock()
 }
 
@@ -612,6 +627,17 @@ func (t *Traffic) releaseFlow(f *mproxy.Flow) {
 	}
 }
 
+func (t *Traffic) takeFlowTask(f *mproxy.Flow) int64 {
+	if f == nil {
+		return 0
+	}
+	t.policyMu.Lock()
+	defer t.policyMu.Unlock()
+	id := t.flowTasks[f.Id.String()]
+	delete(t.flowTasks, f.Id.String())
+	return id
+}
+
 func (t *Traffic) policyEvent(taskID int64, action, detail string) {
 	log.Printf("[engagement] task=%d action=%s %s", taskID, action, detail)
 	_, _ = t.db.Exec(`INSERT INTO policy_events(ts, task_id, action, detail) VALUES (?,?,?,?)`, time.Now().Unix(), taskID, action, detail)
@@ -664,6 +690,7 @@ func (s *sink) Responseheaders(f *mproxy.Flow) { s.t.releaseFlow(f) }
 // transparent passthrough so future requests to it succeed instead of dying.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
 	s.t.releaseFlow(f)
+	s.t.takeFlowTask(f)
 	s.t.maybePassthrough(f, err)
 }
 
@@ -699,6 +726,7 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
+	taskID := t.takeFlowTask(f)
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
@@ -728,10 +756,10 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,task_id,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,'')`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+		len(f.Request.Body), len(f.Response.Body), taskID)
 	if err != nil {
 		log.Printf("[traffic] failed to record %s (write index): %v", url, err)
 		return
@@ -1025,6 +1053,7 @@ type ExchangeMeta struct {
 	ContentType string `json:"content_type"`
 	RespLen     int    `json:"resp_len"`
 	Path        string `json:"path"`
+	TaskID      int64  `json:"task_id,omitempty"`
 }
 
 // Search returns paged exchange metadata (never bodies).
@@ -1080,6 +1109,7 @@ func ftsQuote(s string) string {
 // of -1 skip the response-size bounds. An empty Sort/Order defaults to
 // newest-first by timestamp.
 type PageQuery struct {
+	TaskID  int64  // exact task identity carried by proxy authentication; 0 = all
 	Host    string // host substring
 	Method  string // exact method (case-insensitive)
 	Query   string // broad search box: metadata columns OR captured text
@@ -1142,6 +1172,9 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	if h := strings.TrimSpace(f.Host); h != "" {
 		add("host LIKE ?", "%"+h+"%")
 	}
+	if f.TaskID > 0 {
+		add("task_id=?", f.TaskID)
+	}
 	if m := strings.TrimSpace(f.Method); m != "" {
 		add("method=?", strings.ToUpper(m))
 	}
@@ -1190,7 +1223,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	}
 	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
 	// total and pagination stable even when the sort column has many ties.
-	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
+	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,task_id FROM exchanges` +
 		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
 	qargs := append(append([]any{}, args...), size, page*size)
 	rs, err := t.db.Query(sel, qargs...)
@@ -1200,7 +1233,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	defer rs.Close()
 	for rs.Next() {
 		var m ExchangeMeta
-		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.TaskID); err != nil {
 			return nil, 0, err
 		}
 		rows = append(rows, m)

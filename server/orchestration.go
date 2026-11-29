@@ -492,6 +492,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedPlannerListAssetsBinding()
 	s.seedCompanyScopeRebind()
 	s.seedResearchSkillVisibility()
+	s.enableBundledResearchBrowser()
 	s.enableResearchInteractiveShells()
 	s.seedWorkerReadToolsUnbind() // unbind list_facts/list_companies/list_worker_traces from worker by default (one-time)
 	s.seedWorkerReadbackRebind()  // fix an old migration's mistaken deletion: rebind search_all_worker_traces/get_worker_trace/node_detail to worker (one-time)
@@ -522,11 +523,26 @@ func (s *Server) seedResearchSkillVisibility() {
 		"business-logic-testing", "client-browser-testing",
 		"network-service-enumeration", "evidence-verification",
 	}
-	for _, agentKey := range []string{"worker", "mainagent", "planner"} {
+	for _, agentKey := range []string{"worker", "mainagent"} {
 		if err := s.m.pg.SeedAgentSkillVisibility(agentKey, skills); err != nil {
 			log.Printf("[skills] failed to seed research skills for %s: %v", agentKey, err)
 		}
 	}
+}
+
+// enableBundledResearchBrowser performs the one-time migration from the old
+// disabled default. It only touches the untouched bundled command; custom browser
+// servers and later operator changes remain authoritative.
+func (s *Server) enableBundledResearchBrowser() {
+	const flag = "bundled_research_browser_enabled_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE mcp_servers SET enabled=true WHERE name='browser' AND command='/app/elenxa-browser-mcp'`); err != nil {
+		log.Printf("[browser] failed to enable bundled research browser: %v", err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // enableResearchInteractiveShells turns on Elenxa's existing persistent PTY
@@ -554,7 +570,7 @@ func (s *Server) enableResearchInteractiveShells() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_research_execution_contracts"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -572,7 +588,13 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     SeedTool is first-insert only, so otherwise the schema already seeded in old DBs would never get this new param.
 	//   - list_facts: now paginated, with new limit/before/q params; otherwise the empty schema already seeded in old DBs would
 	//     show "no parameters" on the tool management page, and the model would not get these parameter descriptions.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
+	//   - research execution tools: evidence requirements, goal lineage, ranking,
+	//     and runtime inventory must reach persistent installations after rebuild.
+	refreshBuiltin := map[string]bool{
+		"goal_met": true, "prove_goal": true, "add_intent": true,
+		"record_fact": true, "report_finding": true, "rank_attack_paths": true,
+		"runtime_tool_inventory": true, "insert_assets": true, "list_facts": true,
+	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue
@@ -583,7 +605,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
-	log.Printf("[tools] refreshed orchestration/platform tool schemas to code defaults (one-time)")
+	log.Printf("[tools] refreshed orchestration/platform tool schemas and research execution contracts to code defaults (one-time)")
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by
@@ -665,19 +687,18 @@ func (s *Server) reseedMainAgentPrompt() {
 
 // reseedPlannerPrompt refreshes the planner prompt to the [current code default] - the default body was trimmed and restructured, "restraint" was downgraded to
 // dedup only, "depth over coverage" and "hard floor: must produce output when goals are unmet and no intents are running" were added, and negative-conclusion review got an upper bound.
-// Bump the flag below (currently v2) whenever the default changes substantially so existing old DBs refresh again. SeedPromptIfEmpty is first-insert only and existing versions in old DBs never get it, so use versioning to
+// Bump the flag below whenever the default changes substantially so existing old DBs refresh again. SeedPromptIfEmpty is first-insert only and existing versions in old DBs never get it, so use versioning to
 // [append a new version] and switch to it (ResetPromptToDefault); the old version stays in history, so users who customized it can recover it from the version log.
 // Guarded by a settings flag → runs once. Fresh DBs need nothing (SeedPromptIfEmpty already seeds the latest default). Fully isomorphic to
 // reseedGoalsPrompt.
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_budget_parallelism_v3"
+	const flag = "planner_prompt_goal_lineage_v4"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // try only once, whether or not it succeeds
 	a, err := s.m.pg.GetAgentByKey("planner")
 	if err != nil || a == nil {
-		return // on a fresh DB with no agent row yet, seedPrompts seeds the latest default directly; no migration needed
+		return
 	}
 	tmpl := agent.BuiltinPromptSeeds()["planner"]
 	if tmpl == "" {
@@ -685,13 +706,25 @@ func (s *Server) reseedPlannerPrompt() {
 	}
 	// On a fresh DB seedPrompts already seeded the latest default → the current version already equals the code default; no need to append a duplicate version.
 	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+		_ = s.m.pg.SetSetting(flag, "true")
+		return
+	}
+	managed, err := s.m.pg.CurrentPromptSystemManaged(a.ID)
+	if err != nil {
+		log.Printf("[prompts] could not inspect planner prompt ownership: %v", err)
+		return
+	}
+	if !managed {
+		log.Printf("[prompts] preserving operator-customized planner prompt; new built-in remains available through explicit restore")
+		_ = s.m.pg.SetSetting(flag, "true")
 		return
 	}
 	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 		log.Printf("[prompts] failed to refresh planner prompt to new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended new default version of planner prompt (budget-bound completion + independent-route parallelism floor, one-time)")
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[prompts] appended new default version of planner prompt (budget-bound completion, independent-route parallelism, and explicit goal lineage; one-time)")
 }
 
 // reseedWorkerPrompt refreshes the worker prompt to the [current code default] - the default body's record_fact section dropped the whole sentence "for negative conclusions

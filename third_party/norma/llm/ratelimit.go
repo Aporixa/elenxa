@@ -68,6 +68,7 @@ func (l *rateLimiter) Wait(ctx context.Context, estimatedTokens ...float64) erro
 		return nil
 	}
 	var d time.Duration
+	tokenCost := 0.0
 	if l.sec != nil {
 		d = l.sec.reserveN(1)
 	}
@@ -77,7 +78,8 @@ func (l *rateLimiter) Wait(ctx context.Context, estimatedTokens ...float64) erro
 		}
 	}
 	if l.tokens != nil && len(estimatedTokens) > 0 && estimatedTokens[0] > 0 {
-		if dt := l.tokens.reserveN(estimatedTokens[0]); dt > d {
+		tokenCost = estimatedTokens[0]
+		if dt := l.tokens.reserveN(tokenCost); dt > d {
 			d = dt
 		}
 	}
@@ -89,9 +91,15 @@ func (l *rateLimiter) Wait(ctx context.Context, estimatedTokens ...float64) erro
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
-		// The caller bailed; the reserved tokens are not returned (a minor
-		// over-count under cancellation), which only makes the limiter slightly
-		// more conservative — never less.
+		if l.sec != nil {
+			l.sec.refundN(1)
+		}
+		if l.min != nil {
+			l.min.refundN(1)
+		}
+		if l.tokens != nil && tokenCost > 0 {
+			l.tokens.refundN(tokenCost)
+		}
 		return ctx.Err()
 	case <-t.C:
 		l.report(d)
@@ -134,6 +142,15 @@ func (b *bucket) reserveN(n float64) time.Duration {
 		return 0
 	}
 	return time.Duration(-b.tokens / b.rate * float64(time.Second))
+}
+
+func (b *bucket) refundN(n float64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens += n
+	if b.tokens > b.burst {
+		b.tokens = b.burst
+	}
 }
 
 // RateLimited wraps any Provider so that all of its Stream calls share one rate

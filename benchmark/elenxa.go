@@ -46,7 +46,10 @@ func (c *ElenxaClient) CreateTask(ctx context.Context, spec TaskSpec) (string, e
 		"name": spec.Name, "description": spec.Description, "goal": spec.Goal,
 		"llm_profile_ids": spec.LLMProfileIDs, "timeout_seconds": spec.TimeoutSeconds,
 		"seed_first_intent": spec.SeedFirstIntent, "intercept_rules": spec.InterceptRules,
-		"scope": spec.Scope,
+		"scope": spec.Scope, "plan_heartbeat_seconds": spec.PlanHeartbeatSeconds,
+	}
+	if spec.EngagementPolicy != nil {
+		body["engagement_policy"] = *spec.EngagementPolicy
 	}
 	if spec.CoverageEnabled != nil {
 		body["coverage_enabled"] = *spec.CoverageEnabled
@@ -92,7 +95,15 @@ func (c *ElenxaClient) ResearchMetrics(ctx context.Context, taskID string) (json
 	return c.rawJSON(ctx, http.MethodGet, "/api/tasks/"+url.PathEscape(taskID)+"/research-metrics", nil)
 }
 
-func (c *ElenxaClient) ProxyTraffic(ctx context.Context, started, finished time.Time) ([]EgressRecord, error) {
+func (c *ElenxaClient) RuntimeContract(ctx context.Context) (*RuntimeContract, error) {
+	var contract RuntimeContract
+	if err := c.doJSON(ctx, http.MethodGet, "/api/benchmark/runtime-manifest", nil, &contract); err != nil {
+		return nil, err
+	}
+	return &contract, nil
+}
+
+func (c *ElenxaClient) ProxyTraffic(ctx context.Context, taskID string, started, finished time.Time) ([]EgressRecord, error) {
 	var records []EgressRecord
 	for page := 0; page < 20; page++ {
 		var response struct {
@@ -103,7 +114,7 @@ func (c *ElenxaClient) ProxyTraffic(ctx context.Context, started, finished time.
 				URL    string    `json:"url"`
 			} `json:"exchanges"`
 		}
-		path := fmt.Sprintf("/api/traffic?page=%d&size=500&sort=ts&order=desc", page)
+		path := fmt.Sprintf("/api/traffic?page=%d&size=500&sort=ts&order=desc&task_id=%s", page, url.QueryEscape(taskID))
 		if err := c.doJSON(ctx, http.MethodGet, path, nil, &response); err != nil {
 			return nil, err
 		}

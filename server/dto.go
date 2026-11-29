@@ -157,12 +157,13 @@ type TrafficExchangeDTO struct {
 	Status      int    `json:"status"`
 	ContentType string `json:"content_type"`
 	RespLen     int    `json:"resp_len"`
+	TaskID      string `json:"task_id,omitempty"`
 }
 
 func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 	out := make([]TrafficExchangeDTO, 0, len(ex))
 	for _, e := range ex {
-		out = append(out, TrafficExchangeDTO{
+		dto := TrafficExchangeDTO{
 			ID:          e.ID,
 			TS:          rfc3339(time.Unix(e.TS, 0)),
 			Host:        e.Host,
@@ -171,7 +172,11 @@ func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 			Status:      e.Status,
 			ContentType: e.ContentType,
 			RespLen:     e.RespLen,
-		})
+		}
+		if e.TaskID > 0 {
+			dto.TaskID = i64s(e.TaskID)
+		}
+		out = append(out, dto)
 	}
 	return out
 }

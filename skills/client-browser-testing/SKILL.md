@@ -1,11 +1,15 @@
 ---
 name: client-browser-testing
 description: Use when testing browser trust boundaries, DOM behavior, cross-origin policy, storage, messaging, navigation, or client-side security on an authorized target.
+mcps: [browser]
 ---
 
 # Client and browser testing
 
 Separate browser-observable behavior from server behavior and prove the execution context that creates impact.
+
+Use [references/browser-evidence.md](references/browser-evidence.md) to retain
+the browser context and controls needed for a reproducible conclusion.
 
 ## Trace the data flow
 

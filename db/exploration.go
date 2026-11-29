@@ -1159,6 +1159,23 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.e
 	return exists, err
 }
 
+// HasDirectedPath verifies explicit forward lineage (for example,
+// goal -> intent -> observed fact) rather than accepting graph-wide connectivity
+// through the shared origin node.
+func (s *ExplorationStore) HasDirectedPath(from, to int64) (bool, error) {
+	if from <= 0 || to <= 0 {
+		return false, nil
+	}
+	var connected bool
+	err := s.db.QueryRow(`WITH RECURSIVE walk(id) AS (
+  SELECT $2::bigint
+  UNION
+  SELECT e.to_id FROM exploration_edges e JOIN walk ON e.from_id=walk.id
+  JOIN exploration_nodes n ON n.id=e.to_id AND n.exploration_id=$1
+) SELECT EXISTS(SELECT 1 FROM walk WHERE id=$3)`, s.expID, from, to).Scan(&connected)
+	return connected, err
+}
+
 // HasOpenGoal reports whether this exploration still has any goal in state 'open'.
 // false ⇒ all goals are met/abandoned (or this task has no goals) ⇒ enter the goalless (manual direct-dispatch) branch:
 // the planner stops running, and whether the task ends is decided by whether the frontier is drained. Both met and abandoned count as "settled".
@@ -1178,6 +1195,21 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id
 	}
 	n, _ := res.RowsAffected()
 	return n == 1, nil
+}
+
+// ReopenIntentAfterIncomplete gives an execution-free worker exactly one
+// automatic continuation using its existing transcript. A second incomplete
+// return becomes exhausted so the planner must create a materially different
+// direction instead of burning the budget in a loop.
+func (s *ExplorationStore) ReopenIntentAfterIncomplete(id int64) (string, error) {
+	var state string
+	err := s.db.QueryRow(`UPDATE exploration_nodes
+SET payload=jsonb_set(payload, '{execution_retry_count}', to_jsonb(COALESCE((payload->>'execution_retry_count')::int,0)+1), true),
+    state=CASE WHEN COALESCE((payload->>'execution_retry_count')::int,0) < 1 THEN 'open' ELSE 'exhausted' END,
+    owner=NULL
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running'
+RETURNING state`, id, s.expID).Scan(&state)
+	return state, err
 }
 
 // Stats returns node counts grouped by kind (for dashboard).

@@ -24,7 +24,8 @@ func TestExplorationFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := es.AddIntent(map[string]any{"summary": "enumerate endpoints"}, 5, nil, "planner"); err != nil {
+	i1, err := es.AddIntent(map[string]any{"summary": "enumerate endpoints"}, 5, nil, "planner")
+	if err != nil {
 		t.Fatal(err)
 	}
 	i2, err := es.AddIntent(map[string]any{"summary": "test idor"}, 8, nil, "planner")
@@ -85,6 +86,38 @@ func TestExplorationFlow(t *testing.T) {
 	}
 	if len(lnEdges) != 1 || lnEdges[0].From != i2 || lnEdges[0].To != find || lnEdges[0].Rel != "yields" {
 		t.Fatalf("lineage edges: want i2-yields->find, got %+v", lnEdges)
+	}
+
+	// Completion relevance follows explicit forward lineage. A shared exploration
+	// or origin is insufficient; the goal must spawn the intent that yielded the
+	// evidence.
+	if err := es.Link(goal, RelSpawns, i2); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := es.HasDirectedPath(goal, find); err != nil || !ok {
+		t.Fatalf("goal-to-evidence path: ok=%v err=%v", ok, err)
+	}
+	if ok, err := es.HasDirectedPath(goal, i1); err != nil || ok {
+		t.Fatalf("unlinked intent should not satisfy goal relevance: ok=%v err=%v", ok, err)
+	}
+
+	// An execution-free completion gets one automatic continuation, then becomes
+	// exhausted instead of looping forever.
+	retryID, err := es.AddIntent(map[string]any{"summary": "retry execution contract"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := es.ClaimIntent(retryID, "worker-retry"); err != nil || !ok {
+		t.Fatalf("claim retry intent: ok=%v err=%v", ok, err)
+	}
+	if state, err := es.ReopenIntentAfterIncomplete(retryID); err != nil || state != "open" {
+		t.Fatalf("first incomplete transition: state=%q err=%v", state, err)
+	}
+	if ok, err := es.ClaimIntent(retryID, "worker-retry"); err != nil || !ok {
+		t.Fatalf("reclaim retry intent: ok=%v err=%v", ok, err)
+	}
+	if state, err := es.ReopenIntentAfterIncomplete(retryID); err != nil || state != "exhausted" {
+		t.Fatalf("second incomplete transition: state=%q err=%v", state, err)
 	}
 
 	// activity poll by id cursor

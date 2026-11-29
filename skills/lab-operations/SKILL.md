@@ -7,6 +7,9 @@ description: Use for authorized disposable security labs that require shell oper
 
 Operate the lab as a real multi-step system, not as a sequence of isolated scans.
 
+Use [references/shell-continuity.md](references/shell-continuity.md) when a task
+needs durable shell state or repeated bounded network checks.
+
 ## Before acting
 
 1. Restate the assigned objective and the explicit hosts, networks, accounts, and time limits.
