@@ -151,23 +151,26 @@ type EnrichTrigger interface {
 // WriteCounts breaks down what a worker persisted this run, by node kind, so the
 // engine can log an accurate "wrote back" summary instead of lumping assets and
 // findings under "facts" (record_fact → Facts, insert_assets → Assets,
-// report_finding → Findings; each element of a batch counts once).
+// report_finding → FindingObservations; Findings counts only new canonical
+// vulnerabilities and DuplicateObservations counts grouped repeats).
 type WriteCounts struct {
-	Facts       int
-	Assets      int
-	Findings    int
-	TargetCalls int
+	Facts                 int
+	Assets                int
+	Findings              int
+	FindingObservations   int
+	DuplicateObservations int
+	TargetCalls           int
 }
 
 // Total is every node persisted this run, regardless of kind — the
 // "explored but persisted nothing" signal (Total == 0).
-func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.Findings }
+func (w WriteCounts) Total() int { return w.Facts + w.Assets + w.FindingObservations }
 
 func (w WriteCounts) HasExecution() bool { return w.TargetCalls > 0 }
 
 // String renders the per-kind breakdown for logs, e.g. "facts 1 assets 25 findings 0".
 func (w WriteCounts) String() string {
-	return fmt.Sprintf("facts %d assets %d findings %d target_calls %d", w.Facts, w.Assets, w.Findings, w.TargetCalls)
+	return fmt.Sprintf("facts %d assets %d findings %d finding_observations %d duplicates %d target_calls %d", w.Facts, w.Assets, w.Findings, w.FindingObservations, w.DuplicateObservations, w.TargetCalls)
 }
 
 // Writes reports what this run wrote back, split by node kind (so the engine can
@@ -501,8 +504,18 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// via node_detail(id).
 	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
 	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-	out["findings_total"] = len(vulnNodes)             // total confirmed findings (goal judgment looks at this); details in finding_list (newest window)
-	out["facts"] = len(factNodes)                      // number of exploration facts/conclusions (including negative conclusions)
+	semanticCounts, semanticErr := t.ts.FindingSemanticCounts()
+	if semanticErr == nil {
+		out["findings_observed"] = semanticCounts.Observed
+		out["findings_deduplicated"] = semanticCounts.Deduplicated
+		out["findings_strong_evidence"] = semanticCounts.StrongEvidence
+		// Preserve the old key for compatibility, but make it the canonical
+		// vulnerability count rather than the raw report count.
+		out["findings_total"] = semanticCounts.Deduplicated
+	} else {
+		out["findings_total"] = len(vulnNodes)
+	}
+	out["facts"] = len(factNodes) // number of exploration facts/conclusions (including negative conclusions)
 	// findings are the task's highest-value output -> the overview carries the newest window (<=10 items; vulnNodes is already id DESC, i.e. newest first),
 	// so the planner sees the recently confirmed findings at a glance each round when judging goals; the full/older set comes from list_findings.
 	// each item keeps only {id, summary, from_intent?}: from_intent is the intent that produced this finding.
@@ -515,7 +528,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
-		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
+		if duplicate, ok := fp["duplicate_of_finding_id"].(float64); ok && duplicate > 0 {
+			continue
+		}
+		m := map[string]any{"id": n.ID, "summary": fp["summary"], "canonical_key": fp["canonical_key"]}
+		if evidence, ok := fp["evidence"].(map[string]any); ok {
+			m["evidence_tier"] = evidence["tier"]
+		}
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // which intent produced this finding
 		}
@@ -1054,11 +1073,17 @@ func compactFinding(n *db.Node) map[string]any {
 	if sv, ok := p["severity"]; ok && sv != nil && sv != "" {
 		m["severity"] = sv
 	}
+	if key, ok := p["canonical_key"]; ok && key != nil && key != "" {
+		m["canonical_key"] = key
+	}
+	if evidence, ok := p["evidence"].(map[string]any); ok && evidence["tier"] != nil {
+		m["evidence_tier"] = evidence["tier"]
+	}
 	return m
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "List the [confirmed findings] of this task and directly linked tasks (compact: id+task_id+intent_id+vulnclass+severity+summary+state). Entries from linked tasks carry source_task_id/inherited=true and are read-only. This contains findings only; for ordinary exploration facts use list_facts, for details use node_detail(id).",
+	return t.readExpTool("list_findings", "List the deduplicated [confirmed vulnerabilities] of this task and directly linked tasks (compact: id+task_id+intent_id+vulnclass+severity+summary+state+evidence_tier+observation_count). Repeated observations remain auditable but are grouped into their canonical vulnerability here. Entries from linked tasks carry source_task_id/inherited=true and are read-only. For ordinary exploration facts use list_facts, for details use node_detail(id).",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
@@ -1070,11 +1095,33 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 			if taskID <= 0 {
 				taskID, _ = t.ts.TaskID()
 			}
+			observations := map[int64]int{}
+			for _, n := range f {
+				var payload struct {
+					DuplicateOfID int64 `json:"duplicate_of_finding_id"`
+				}
+				_ = json.Unmarshal(n.Payload, &payload)
+				rootID := n.FindingID
+				if payload.DuplicateOfID > 0 {
+					rootID = payload.DuplicateOfID
+				}
+				if rootID > 0 {
+					observations[rootID]++
+				}
+			}
 			out := make([]map[string]any, 0, len(f))
 			for _, n := range f {
+				var payload struct {
+					DuplicateOfID int64 `json:"duplicate_of_finding_id"`
+				}
+				_ = json.Unmarshal(n.Payload, &payload)
+				if payload.DuplicateOfID > 0 {
+					continue
+				}
 				m := compactFinding(n)
 				if n.FindingID > 0 {
 					m["finding_id"], m["finding_node_id"], m["traffic_count"] = n.FindingID, n.ID, n.TrafficCount
+					m["observation_count"] = observations[n.FindingID]
 				}
 				if n.Inherited {
 					m["task_id"] = n.SourceTaskID
@@ -1435,16 +1482,17 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"vulnclass": str("Vulnerability class"), "name": str("Vulnerability name"), "severity": str("critical|high|medium|low"), "summary": str("Finding summary"),
 		"intent_id": idp("Intent id in the current task"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Affected asset ids"},
 		"evidence":         str("Evidence/PoC text"),
+		"verification":     str("Optional independent replay/control/read-back performed after the initial proof. Include the repeated command/request and decisive result. Supplying prose without at least two completed target tool results does not raise the evidence tier."),
 		"evidence_hint_id": idp("Optional: ID of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried automatically. Cannot reference inherited hints or hints for other vulnerabilities"),
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the vulnerability conclusion, then fill in the real IDs in reproduction order. For TCP and other non-HTTP vulnerabilities, or when nothing was captured or no exact record can be found, omit it or pass []; this does not block reporting -- explain why in evidence and provide other verifiable evidence. Do not guess IDs, infer association from domain/time, or re-probe just to capture packets. Roles: baseline normal control / proof vulnerability proof / verification additional verification / supporting supporting evidence.",
 			"items": obj(map[string]any{"traffic_id": str("Real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("How this traffic supports the vulnerability conclusion")}, "traffic_id")},
 	}, "vulnclass", "severity", "summary", "evidence"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
-			VulnClass, Name, Severity, Summary, Evidence string
-			IntentID                                     json.RawMessage   `json:"intent_id"`
-			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
-			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
-			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			VulnClass, Name, Severity, Summary, Evidence, Verification string
+			IntentID                                                   json.RawMessage   `json:"intent_id"`
+			AssetIDs                                                   []json.RawMessage `json:"asset_ids"`
+			TrafficRefs                                                []db.TrafficRef   `json:"traffic_refs"`
+			EvidenceHintID                                             json.RawMessage   `json:"evidence_hint_id"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1473,7 +1521,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, EvidenceToolUseIDs: t.targetEvidence(), Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Verification: a.Verification, EvidenceToolUseIDs: t.targetEvidence(), Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1485,16 +1533,21 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		if t.notifyFinding != nil {
+		if !recorded.Deduplicated && t.notifyFinding != nil {
 			iid := input.IntentID
 			if iid <= 0 {
 				iid = t.ownerNode
 			}
 			t.notifyFinding(iid, a.Summary)
-		} else if t.notify != nil {
+		} else if !recorded.Deduplicated && t.notify != nil {
 			t.notify()
 		}
-		t.writes.Findings++
+		t.writes.FindingObservations++
+		if recorded.Deduplicated {
+			t.writes.DuplicateObservations++
+		} else {
+			t.writes.Findings++
+		}
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
 			recorded.Traffic.Bindings[i].Snapshot.ReqHead = ""
@@ -1511,6 +1564,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if !findingTrafficBindingEnabled() {
 				result.EvidenceNote = "Finding saved. Agent automatic traffic binding is disabled; traffic can be linked manually on the page."
 			}
+		}
+		if recorded.Deduplicated {
+			result.EvidenceNote = fmt.Sprintf("Observation saved and grouped with canonical finding %d; do not report or probe this vulnerability again unless a materially different impact or surface is demonstrated.", recorded.DuplicateOfID)
 		}
 		raw, _ := json.Marshal(result)
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
@@ -1567,7 +1623,10 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, confidence, t.worker, pidList(it.AssetIDs))
+	// Confidence belongs in payload. The graph-state schema intentionally uses
+	// confirmed/dismissed/origin for fact lifecycle; writing observed/inferred as
+	// state caused PostgreSQL's ck_node_state constraint to reject valid facts.
+	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
 	if err != nil {
 		return 0, err
 	}

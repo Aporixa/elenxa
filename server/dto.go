@@ -66,10 +66,13 @@ type TaskDTO struct {
 
 // FindingSeverityDTO is the per-severity finding count in the task list (critical/high/medium/low).
 type FindingSeverityDTO struct {
-	Critical int `json:"critical"`
-	High     int `json:"high"`
-	Medium   int `json:"medium"`
-	Low      int `json:"low"`
+	Critical       int `json:"critical"`
+	High           int `json:"high"`
+	Medium         int `json:"medium"`
+	Low            int `json:"low"`
+	Observed       int `json:"observed"`
+	Deduplicated   int `json:"deduplicated"`
+	StrongEvidence int `json:"strong_evidence"`
 }
 
 func applyTaskArchiveBlocker(dto *TaskDTO, blockers map[int64]int64) {
@@ -315,6 +318,11 @@ type FindingDTO struct {
 	ReportEvidenceVersion int64                      `json:"report_evidence_version"`
 	ReportStale           bool                       `json:"report_stale"`
 	TrafficBindings       []db.FindingTrafficBinding `json:"traffic_bindings,omitempty"`
+	CanonicalKey          string                     `json:"canonical_key,omitempty"`
+	DuplicateOfID         string                     `json:"duplicate_of_finding_id,omitempty"`
+	EvidenceTier          string                     `json:"evidence_tier"`
+	Verification          string                     `json:"verification,omitempty"`
+	ObservationCount      int                        `json:"observation_count"`
 
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
@@ -424,6 +432,12 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 			d.FindingID = i64s(m.ID)
 			d.Status = m.Status
 			d.TrafficCount = m.TrafficCount
+			d.CanonicalKey = m.CanonicalKey
+			d.EvidenceTier = m.EvidenceTier
+			d.ObservationCount = m.ObservationCount
+			if m.DuplicateOfID != nil {
+				d.DuplicateOfID = i64s(*m.DuplicateOfID)
+			}
 			d.Assets = findingAssetDTOs(m.AssetIDs, assets)
 		}
 		out = append(out, d)
@@ -455,6 +469,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		FindingID:    i64s(f.ID),
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
+		CanonicalKey: f.CanonicalKey, EvidenceTier: f.EvidenceTier, Verification: f.Verification, ObservationCount: f.ObservationCount,
 		VulnClass: f.VulnClass,
 		Name:      f.Name,
 		Severity:  f.Severity,
@@ -463,6 +478,9 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Evidence:  f.Evidence,
 		Report:    f.Report,
 		TS:        rfc3339(f.CreatedAt),
+	}
+	if f.DuplicateOfID != nil {
+		d.DuplicateOfID = i64s(*f.DuplicateOfID)
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {

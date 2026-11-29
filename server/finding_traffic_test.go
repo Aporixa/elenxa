@@ -384,6 +384,18 @@ func TestFindingTrafficFailedReportDoesNotTrigger(t *testing.T) {
 	if got := scheduler.mustState(schedKeyLastToolCall); got != strconv.FormatInt(id, 10) {
 		t.Fatal("failed finding must still advance watermark", got)
 	}
+	duplicateID, err := s.m.pg.Exploration(task.ExplorationID).AppendActivity(db.Activity{
+		Kind: "tool_result", Tool: "report_finding", ToolUseID: "duplicate-fixture",
+		Detail: `finding recorded: 99
+{"finding_id":"100","deduplicated":true,"duplicate_of_finding_id":"1"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler.fireToolCalls([]*db.AgentTrigger{{OnToolCall: true, ToolNames: []string{"report_finding"}, AgentKey: "reporter"}})
+	if got := scheduler.mustState(schedKeyLastToolCall); got != strconv.FormatInt(duplicateID, 10) {
+		t.Fatal("duplicate observation must advance watermark without triggering a reporter", got)
+	}
 }
 
 func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {

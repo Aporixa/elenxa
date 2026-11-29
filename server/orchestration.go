@@ -570,7 +570,7 @@ func (s *Server) enableResearchInteractiveShells() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_research_execution_contracts"
+	const flag = "tool_schema_refresh_v9_semantic_findings"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -692,7 +692,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // Guarded by a settings flag → runs once. Fresh DBs need nothing (SeedPromptIfEmpty already seeds the latest default). Fully isomorphic to
 // reseedGoalsPrompt.
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_goal_lineage_v4"
+	const flag = "planner_prompt_semantic_findings_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

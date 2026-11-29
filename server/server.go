@@ -1063,10 +1063,13 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		dto.GoalsMet = metric.Goals.Met
 		dto.InFlight = metric.RunningIntents
 		dto.Findings = FindingSeverityDTO{
-			Critical: metric.Findings.Critical,
-			High:     metric.Findings.High,
-			Medium:   metric.Findings.Medium,
-			Low:      metric.Findings.Low,
+			Critical:       metric.Findings.Critical,
+			High:           metric.Findings.High,
+			Medium:         metric.Findings.Medium,
+			Low:            metric.Findings.Low,
+			Observed:       metric.Findings.Observed,
+			Deduplicated:   metric.Findings.Deduplicated,
+			StrongEvidence: metric.Findings.StrongEvidence,
 		}
 		dtos = append(dtos, dto)
 	}
@@ -3887,6 +3890,7 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 			assets += c
 		}
 		fnd, _ := t.Store.ListByKind(db.KindFinding, 1000)
+		fnd = canonicalFindingNodes(fnd)
 		fr, _ := t.Store.Frontier(1000)
 		return fmt.Sprintf("(Rule mode, no LLM configured) Current situation: assets %d, open intents %d, confirmed findings %d.\nAvailable commands: \"intent ...\" to inject an intent, \"hint ...\" to give the planner a hint.", assets, len(fr), len(fnd))
 	}
@@ -3899,6 +3903,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // findings only (facts are a separate KindFact and are not included in the report)
+	findings = canonicalFindingNodes(findings)
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
@@ -3913,6 +3918,22 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(md))
+}
+
+// canonicalFindingNodes removes repeated observations from summary/report
+// consumers while preserving those observations in the graph and Findings UI.
+func canonicalFindingNodes(nodes []*db.Node) []*db.Node {
+	out := make([]*db.Node, 0, len(nodes))
+	for _, node := range nodes {
+		var payload struct {
+			DuplicateOfID int64 `json:"duplicate_of_finding_id"`
+		}
+		if json.Unmarshal(node.Payload, &payload) == nil && payload.DuplicateOfID > 0 {
+			continue
+		}
+		out = append(out, node)
+	}
+	return out
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {

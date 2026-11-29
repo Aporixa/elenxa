@@ -951,8 +951,11 @@ export default function TasksPage() {
                       onSort={sortTasksBy}
                     />
                     <TableHead className="text-center">Goal progress</TableHead>
-                    <TableHead className="text-center" title="Critical / High / Medium / Low">
-                      Findings <span className="text-muted-foreground font-normal">C/H/M/L</span>
+                    <TableHead
+                      className="text-center"
+                      title="Deduplicated vulnerabilities by severity; observed reports and strong evidence are shown below"
+                    >
+                      Vulnerabilities <span className="text-muted-foreground font-normal">C/H/M/L</span>
                     </TableHead>
                     <TableHead className="text-center">Running workers</TableHead>
                     <SortableTaskHead
@@ -1223,20 +1226,29 @@ const TaskRow = React.memo(function TaskRow({
         {(() => {
           const f = task.findings;
           const total = f ? f.critical + f.high + f.medium + f.low : 0;
-          if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
-          const seg = (n: number, cls: string) => (
-            <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>
-          );
+          if (!f) return <span className="text-muted-foreground">0</span>;
+          const seg = (n: number, cls: string) => <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>;
           return (
-            <span className="font-medium whitespace-nowrap" title="Critical / High / Medium / Low">
-              {seg(f.critical, "text-rose-600 dark:text-rose-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.high, "text-red-600 dark:text-red-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.medium, "text-amber-600 dark:text-amber-400")}
-              <span className="text-muted-foreground">/</span>
-              {seg(f.low, "text-slate-600 dark:text-slate-400")}
-            </span>
+            <div className="flex flex-col items-center gap-0.5">
+              <span
+                className="font-medium whitespace-nowrap"
+                title="Deduplicated vulnerabilities: Critical / High / Medium / Low"
+              >
+                {seg(f.critical, "text-rose-600 dark:text-rose-400")}
+                <span className="text-muted-foreground">/</span>
+                {seg(f.high, "text-red-600 dark:text-red-400")}
+                <span className="text-muted-foreground">/</span>
+                {seg(f.medium, "text-amber-600 dark:text-amber-400")}
+                <span className="text-muted-foreground">/</span>
+                {seg(f.low, "text-slate-600 dark:text-slate-400")}
+              </span>
+              <span
+                className="text-muted-foreground whitespace-nowrap"
+                title="Observed reports / vulnerabilities with replayed proof or recorded traffic"
+              >
+                {f.observed ?? total} observed · {f.strong_evidence ?? 0} strong
+              </span>
+            </div>
           );
         })()}
       </TableCell>

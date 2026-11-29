@@ -1228,7 +1228,32 @@ func (s *ExplorationStore) Stats() (map[string]int, error) {
 		}
 		out[k] = c
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if counts, err := s.FindingSemanticCounts(); err == nil {
+		out["finding_observed"] = counts.Observed
+		out["finding_deduplicated"] = counts.Deduplicated
+		out["finding_strong_evidence"] = counts.StrongEvidence
+	}
+	return out, nil
+}
+
+type FindingSemanticCounts struct {
+	Observed, Deduplicated, StrongEvidence int
+}
+
+// FindingSemanticCounts keeps benchmark-independent finding semantics: every
+// report is an observation, canonical rows are deduplicated vulnerabilities,
+// and strong evidence means replayed proof or recorded traffic.
+func (s *ExplorationStore) FindingSemanticCounts() (FindingSemanticCounts, error) {
+	var out FindingSemanticCounts
+	err := s.db.QueryRow(`SELECT count(*),
+count(*) FILTER (WHERE duplicate_of_id IS NULL),
+count(*) FILTER (WHERE duplicate_of_id IS NULL AND evidence_tier IN ('reproduced','recorded_traffic'))
+FROM findings WHERE task_id=(SELECT id FROM tasks WHERE exploration_id=$1)`, s.expID).
+		Scan(&out.Observed, &out.Deduplicated, &out.StrongEvidence)
+	return out, err
 }
 
 // --- activity (poll by global id cursor) ---
@@ -1327,7 +1352,10 @@ type GoalCounts struct{ Total, Met int }
 
 // FindingSeverityCounts breaks a task's findings down by severity for the task
 // list (records with a severity outside the whitelist or empty are not counted in any bucket).
-type FindingSeverityCounts struct{ Critical, High, Medium, Low int }
+type FindingSeverityCounts struct {
+	Critical, High, Medium, Low            int
+	Observed, Deduplicated, StrongEvidence int
+}
 
 // TaskListMetrics contains the aggregates rendered in task lists.
 type TaskListMetrics struct {
@@ -1355,7 +1383,10 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		       COALESCE(finding_metrics.critical,0),
 		       COALESCE(finding_metrics.high,0),
 		       COALESCE(finding_metrics.medium,0),
-		       COALESCE(finding_metrics.low,0)
+		       COALESCE(finding_metrics.low,0),
+		       COALESCE(finding_metrics.observed,0),
+		       COALESCE(finding_metrics.deduplicated,0),
+		       COALESCE(finding_metrics.strong_evidence,0)
 		FROM tasks task
 		LEFT JOIN LATERAL (
 			SELECT SUM(input_tokens) AS input_tokens,
@@ -1384,10 +1415,13 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			WHERE exploration_id=task.exploration_id AND kind='intent' AND state='running'
 		) intent_metrics ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) FILTER (WHERE severity='critical') AS critical,
-			       COUNT(*) FILTER (WHERE severity='high')     AS high,
-			       COUNT(*) FILTER (WHERE severity='medium')   AS medium,
-			       COUNT(*) FILTER (WHERE severity='low')      AS low
+			SELECT COUNT(*) FILTER (WHERE duplicate_of_id IS NULL AND severity='critical') AS critical,
+			       COUNT(*) FILTER (WHERE duplicate_of_id IS NULL AND severity='high')     AS high,
+			       COUNT(*) FILTER (WHERE duplicate_of_id IS NULL AND severity='medium')   AS medium,
+			       COUNT(*) FILTER (WHERE duplicate_of_id IS NULL AND severity='low')      AS low,
+			       COUNT(*) AS observed,
+			       COUNT(*) FILTER (WHERE duplicate_of_id IS NULL) AS deduplicated,
+			       COUNT(*) FILTER (WHERE duplicate_of_id IS NULL AND evidence_tier IN ('reproduced','recorded_traffic')) AS strong_evidence
 			FROM findings
 			WHERE task_id=task.id
 		) finding_metrics ON true
@@ -1414,6 +1448,9 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			&metrics.Findings.High,
 			&metrics.Findings.Medium,
 			&metrics.Findings.Low,
+			&metrics.Findings.Observed,
+			&metrics.Findings.Deduplicated,
+			&metrics.Findings.StrongEvidence,
 		); err != nil {
 			return nil, err
 		}

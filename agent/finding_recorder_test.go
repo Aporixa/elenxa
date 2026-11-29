@@ -31,6 +31,7 @@ func TestReportFindingOptionalTrafficWithoutCapture(t *testing.T) {
 	ts.SetFindingRecorder(evidence.New(d, nil, t.TempDir()))
 	notices := 0
 	ts.notifyFinding = func(int64, string) { notices++ }
+	var recorded []*db.RecordedFinding
 	for _, refs := range []string{"", `,"traffic_refs":[]`, `,"traffic_refs":null`} {
 		res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"TCP","severity":"low","summary":"verified TCP fixture","evidence":"command output proves the finding"`+refs+`}`), nil)
 		if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
@@ -40,13 +41,23 @@ func TestReportFindingOptionalTrafficWithoutCapture(t *testing.T) {
 		if err := json.Unmarshal([]byte(strings.SplitN(res.Flatten(), "\n", 2)[1]), &out); err != nil {
 			t.Fatal(err)
 		}
+		recorded = append(recorded, &out)
 		f, err := d.GetFinding(out.FindingID)
 		if err != nil || f == nil || len(out.Traffic.Bindings) != 0 || f.Evidence != "command output proves the finding" {
 			t.Fatalf("lost non-HTTP evidence: %+v %v", f, err)
 		}
 	}
-	if notices != 3 {
-		t.Fatalf("successful reports notified %d times", notices)
+	if notices != 1 {
+		t.Fatalf("semantic duplicates should notify only once, got %d notices", notices)
+	}
+	counts, err := ts.ts.FindingSemanticCounts()
+	if err != nil || counts.Observed != 3 || counts.Deduplicated != 1 {
+		t.Fatalf("semantic counts=%+v err=%v", counts, err)
+	}
+	if recorded[0].Deduplicated || !recorded[1].Deduplicated || !recorded[2].Deduplicated ||
+		recorded[1].DuplicateOfID != recorded[0].FindingID || recorded[2].DuplicateOfID != recorded[0].FindingID ||
+		recorded[2].ObservationCount != 3 {
+		t.Fatalf("unexpected canonical grouping: %+v", recorded)
 	}
 }
 

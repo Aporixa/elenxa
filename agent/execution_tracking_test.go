@@ -56,3 +56,38 @@ func TestTargetFacingToolClassification(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordFactKeepsConfidenceOutOfNodeState(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("fact state", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	store := d.Exploration(task.ExplorationID)
+	intentID, err := store.AddIntent(map[string]any{"summary": "check endpoint"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := NewToolSet(store, "worker")
+	ts.ownerNode = intentID
+	ts.recordTargetEvidence("tool-result-1")
+	id, err := ts.recordOneFact(factItem{Summary: "endpoint result", Evidence: "curl returned 503", Confidence: "inferred"}, intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := store.GetNode(id)
+	if err != nil || node == nil {
+		t.Fatalf("fact missing: node=%+v err=%v", node, err)
+	}
+	if node.State != "confirmed" {
+		t.Fatalf("fact node state=%q; confidence must remain in payload", node.State)
+	}
+	var payload struct {
+		Confidence string `json:"confidence"`
+	}
+	if err := json.Unmarshal(node.Payload, &payload); err != nil || payload.Confidence != "inferred" {
+		t.Fatalf("confidence payload=%q err=%v", payload.Confidence, err)
+	}
+}

@@ -1139,6 +1139,25 @@ CREATE TRIGGER trg_conversation_retest_delete BEFORE DELETE ON conversations
 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT NULL DEFAULT 0;
+-- General-purpose semantic grouping and evidence strength. Every report remains
+-- an auditable observation; duplicate_of_id identifies the canonical vulnerability.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS canonical_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS duplicate_of_id BIGINT REFERENCES findings(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_tier TEXT NOT NULL DEFAULT 'observed';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_findings_task_canonical ON findings(task_id, canonical_key, id);
+CREATE INDEX IF NOT EXISTS idx_findings_duplicate_of ON findings(duplicate_of_id) WHERE duplicate_of_id IS NOT NULL;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid='findings'::regclass AND conname='ck_findings_evidence_tier'
+    ) THEN
+        ALTER TABLE findings ADD CONSTRAINT ck_findings_evidence_tier
+            CHECK (evidence_tier IN ('observed','reproduced','recorded_traffic'));
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,

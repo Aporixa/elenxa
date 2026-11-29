@@ -230,6 +230,24 @@ VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingI
 		}
 	}
 	if changed {
+		if _, err := tx.Exec(`UPDATE findings SET evidence_tier=$2 WHERE id=$1`, findingID, EvidenceTierRecordedTraffic); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE exploration_nodes n SET payload=jsonb_set(payload,'{evidence,tier}',to_jsonb($2::text),true)
+FROM findings f WHERE f.id=$1 AND n.id=f.node_id`, findingID, EvidenceTierRecordedTraffic); err != nil {
+			return err
+		}
+		// When this row is a repeated observation, its independently recorded
+		// traffic also strengthens the canonical vulnerability.
+		if _, err := tx.Exec(`UPDATE findings SET evidence_tier=$2
+WHERE id=(SELECT duplicate_of_id FROM findings WHERE id=$1)`, findingID, EvidenceTierRecordedTraffic); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE exploration_nodes n SET payload=jsonb_set(payload,'{evidence,tier}',to_jsonb($2::text),true)
+FROM findings observed JOIN findings canonical ON canonical.id=observed.duplicate_of_id
+WHERE observed.id=$1 AND n.id=canonical.node_id`, findingID, EvidenceTierRecordedTraffic); err != nil {
+			return err
+		}
 		return bumpEvidenceVersionTx(tx, findingID)
 	}
 	return nil
@@ -328,14 +346,20 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
+	Verification                                         string
 	EvidenceToolUseIDs                                   []string
 	AssetIDs                                             []int64
 }
 
 type RecordedFinding struct {
-	FindingID int64           `json:"finding_id,string"`
-	NodeID    int64           `json:"finding_node_id,string"`
-	Traffic   *FindingTraffic `json:"traffic"`
+	FindingID        int64           `json:"finding_id,string"`
+	NodeID           int64           `json:"finding_node_id,string"`
+	CanonicalKey     string          `json:"canonical_key"`
+	DuplicateOfID    int64           `json:"duplicate_of_finding_id,string,omitempty"`
+	Deduplicated     bool            `json:"deduplicated"`
+	EvidenceTier     string          `json:"evidence_tier"`
+	ObservationCount int             `json:"observation_count"`
+	Traffic          *FindingTraffic `json:"traffic"`
 }
 
 // ctx is passed in by the caller as the context used for this transaction (rather than taking context.Background internally):
@@ -345,6 +369,12 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		return nil, err
 	}
 	if in.TaskID > 0 {
+		// Finding reports can arrive from several workers at once. Serialize the
+		// semantic lookup+insert per task so two first observations cannot both
+		// become canonical records for the same vulnerability.
+		if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, findingEvidenceLockKey+in.TaskID); err != nil {
+			return nil, err
+		}
 		var expID int64
 		if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, in.TaskID).Scan(&expID); err != nil {
 			return nil, err
@@ -362,12 +392,26 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id must be an intent of this task (linked-task intents are read-only)")
 		}
 	}
-	evidence := map[string]any{"by": in.Worker, "poc": in.Evidence}
+	canonicalKey := CanonicalFindingKey(in)
+	evidenceTier := FindingEvidenceTier(in.Verification, in.EvidenceToolUseIDs, len(prepared) > 0)
+	var duplicateOfID int64
+	if in.TaskID > 0 {
+		err := tx.QueryRow(`SELECT id FROM findings
+WHERE task_id=$1 AND canonical_key=$2 AND duplicate_of_id IS NULL
+ORDER BY id LIMIT 1`, in.TaskID, canonicalKey).Scan(&duplicateOfID)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+	}
+	evidence := map[string]any{"by": in.Worker, "poc": in.Evidence, "tier": evidenceTier}
+	if strings.TrimSpace(in.Verification) != "" {
+		evidence["verification"] = in.Verification
+	}
 	if len(in.EvidenceToolUseIDs) > 0 {
 		evidence["tool_use_ids"] = in.EvidenceToolUseIDs
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": evidence})
-	out := &RecordedFinding{}
+	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": evidence, "canonical_key": canonicalKey, "duplicate_of_finding_id": duplicateOfID})
+	out := &RecordedFinding{CanonicalKey: canonicalKey, DuplicateOfID: duplicateOfID, Deduplicated: duplicateOfID > 0, EvidenceTier: evidenceTier}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
 		return nil, err
@@ -387,24 +431,48 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,canonical_key,duplicate_of_id,evidence_tier,verification,status)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,NULLIF($11,0),$12,$13,CASE WHEN $11>0 THEN 'duplicate' ELSE 'pending' END) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), canonicalKey, duplicateOfID, evidenceTier, in.Verification).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// Register a push event in the **same transaction**: committing guarantees that "vulnerability persisted" and "push job exists"
 	// are atomically consistent, with no window where the commit succeeds but nothing is enqueued and the message is lost forever.
 	// Failures here are isolated by a savepoint and do not affect the vulnerability write (see the function comment), so the return value is ignored.
-	RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
-		Kind:      notify.EventFindingCreated,
-		FindingID: out.FindingID,
-		TaskID:    in.TaskID,
-		VulnClass: in.VulnClass,
-		Name:      in.Name,
-		Severity:  in.Severity,
-		Summary:   in.Summary,
-		AssetIDs:  assets,
-	})
+	if duplicateOfID == 0 {
+		RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
+			Kind:      notify.EventFindingCreated,
+			FindingID: out.FindingID,
+			TaskID:    in.TaskID,
+			VulnClass: in.VulnClass,
+			Name:      in.Name,
+			Severity:  in.Severity,
+			Summary:   in.Summary,
+			AssetIDs:  assets,
+		})
+	}
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
+		return nil, err
+	}
+	rootID := out.FindingID
+	if duplicateOfID > 0 {
+		rootID = duplicateOfID
+		// A repeated independent observation can strengthen the canonical record.
+		result, promoteErr := tx.Exec(`UPDATE findings SET evidence_tier=$2
+WHERE id=$1 AND CASE evidence_tier WHEN 'recorded_traffic' THEN 3 WHEN 'reproduced' THEN 2 ELSE 1 END
+ < CASE $2 WHEN 'recorded_traffic' THEN 3 WHEN 'reproduced' THEN 2 ELSE 1 END`, rootID, evidenceTier)
+		if promoteErr != nil {
+			return nil, promoteErr
+		}
+		if promoted, rowsErr := result.RowsAffected(); rowsErr != nil {
+			return nil, rowsErr
+		} else if promoted > 0 {
+			if _, err := tx.Exec(`UPDATE exploration_nodes n SET payload=jsonb_set(payload,'{evidence,tier}',to_jsonb($2::text),true)
+FROM findings f WHERE f.id=$1 AND n.id=f.node_id`, rootID, evidenceTier); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := tx.QueryRow(`SELECT count(*) FROM findings WHERE id=$1 OR duplicate_of_id=$1`, rootID).Scan(&out.ObservationCount); err != nil {
 		return nil, err
 	}
 	var err error
