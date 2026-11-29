@@ -2,9 +2,40 @@ package agent
 
 import (
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
+
+var quantifiedGoalRE = regexp.MustCompile(`(?i)\b(\d+)\s+(?:distinct\s+)?(?:challenge|challenges|vulnerability|vulnerabilities|finding|findings|flag|flags)\b`)
+
+func quantifiedGoalTarget(goal string) int {
+	m := quantifiedGoalRE.FindStringSubmatch(goal)
+	if len(m) != 2 {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+func quantitativeEvidenceCount(text string) int {
+	max := 0
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b(\d+)\s+of\s+\d+\b`),
+		regexp.MustCompile(`(?i)\b(\d+)\s+(?:completed|solved|confirmed|passed|found|challenges?|vulnerabilities?|findings?|flags?)\b`),
+		regexp.MustCompile(`(?i)\b(?:completed|solved|confirmed|passed|found|count)\D{0,12}(\d+)\b`),
+		regexp.MustCompile(`(?i)"(?:completed|solved|confirmed|passed|count)"\s*:\s*(\d+)`),
+	}
+	for _, pattern := range patterns {
+		for _, match := range pattern.FindAllStringSubmatch(text, -1) {
+			if n, _ := strconv.Atoi(match[1]); n > max {
+				max = n
+			}
+		}
+	}
+	return max
+}
 
 // openEndedOptimizationGoal identifies goals whose success criterion is to keep
 // improving a result rather than to reach a finite, independently verifiable

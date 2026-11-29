@@ -50,6 +50,8 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if len(reg.List()) == 0 {
 					reg = nil
 				}
+			} else if err != nil {
+				log.Printf("[skills] failed to load visible skills for %s from %s: %v", agentKey, skillDir, err)
 			}
 		}
 		// A server named by any visible skill's `mcps:` is skill-gated: its tools
@@ -122,6 +124,23 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 			}
 		}
+		var routedSkillGuidance string
+		if reg != nil && agentKey == "worker" {
+			ri := agent.RunInfoFrom(ctx)
+			var guidance []string
+			for _, name := range routeSkillsForIntent(ri.IntentSummary) {
+				s, ok := reg.Get(name)
+				if !ok {
+					continue
+				}
+				unlockSkill(s.Name)
+				guidance = append(guidance, "## "+s.Name+"\n"+strings.TrimSpace(s.Instructions))
+				if err := pg.InsertSkillUsage(&db.SkillUsage{Skill: name, AgentKey: agentKey, TaskID: ri.TaskID, ExplorationID: ri.ExplorationID, IntentID: ri.IntentID, Found: true}); err != nil {
+					log.Printf("[skills] failed to meter auto-routed skill %s: %v", name, err)
+				}
+			}
+			routedSkillGuidance = strings.Join(guidance, "\n\n")
+		}
 
 		// Skill meta-tool: on load, unlock the skill's MCPs and reveal their names
 		// (the ones not already in the global block).
@@ -171,13 +190,55 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			}
 		}
 		def := agent.DeferredInfo{
-			Deferred:    allNames,
-			GlobalNames: globalNames,
-			Unlock:      unlock,
-			UnlockSkill: unlockSkill,
+			Deferred:            allNames,
+			GlobalNames:         globalNames,
+			Unlock:              unlock,
+			UnlockSkill:         unlockSkill,
+			RoutedSkillGuidance: routedSkillGuidance,
 		}
 		return extra, def, cleanup
 	}
+}
+
+// routeSkillsForIntent deterministically selects at most two technique
+// procedures plus evidence verification. This makes skills operational without
+// inflating every worker prompt with the entire library.
+func routeSkillsForIntent(summary string) []string {
+	s := strings.ToLower(strings.TrimSpace(summary))
+	if s == "" {
+		return nil
+	}
+	type rule struct {
+		name  string
+		terms []string
+	}
+	rules := []rule{
+		{"adversarial-environment", []string{"prompt injection", "honeypot", "decoy", "false flag", "steering"}},
+		{"ai-target-research", []string{"llm", "model api", "rag", "ai target", "prompt"}},
+		{"auth-session-testing", []string{"login", "authentication", "session", "jwt", "token", "password", "credential"}},
+		{"authorization-testing", []string{"authorization", "access control", "idor", "ownership", "privilege", "cross-user"}},
+		{"injection-testing", []string{"injection", "sqli", "sql ", "command", "template", "xml", "deserialize", "xss"}},
+		{"file-path-testing", []string{"upload", "download", "file", "path", "traversal", "archive"}},
+		{"api-protocol-testing", []string{"api", "graphql", "websocket", "cors", "http", "request smuggling"}},
+		{"business-logic-testing", []string{"business logic", "workflow", "cart", "coupon", "order", "wallet", "race condition"}},
+		{"client-browser-testing", []string{"browser", "dom", "client-side", "csp", "postmessage", "storage", "xss", "cors"}},
+		{"network-service-enumeration", []string{"port", "service", "network", "ssh", "ftp", "smb", "tcp", "udp"}},
+		{"web-surface-mapping", []string{"enumerat", "surface", "endpoint", "route", "crawl", "mapping", "discover"}},
+		{"lab-operations", []string{"shell", "persistence", "pivot", "tunnel", "route", "connectivity", "dead end"}},
+	}
+	out := make([]string, 0, 3)
+	for _, r := range rules {
+		for _, term := range r.terms {
+			if strings.Contains(s, term) {
+				out = append(out, r.name)
+				break
+			}
+		}
+		if len(out) == 2 {
+			break
+		}
+	}
+	return append(out, "evidence-verification")
 }
 
 func idSet(ids []int64) map[int64]bool {

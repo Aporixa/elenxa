@@ -740,6 +740,18 @@ func (d *DB) CurrentPrompt(agentID int64) (string, error) {
 	return tmpl.String, err
 }
 
+// CurrentPromptSystemManaged reports whether the active prompt was last written
+// by Elenxa itself. Prompt migrations use this to preserve operator-authored
+// customization rather than silently replacing it on startup.
+func (d *DB) CurrentPromptSystemManaged(agentID int64) (bool, error) {
+	var by sql.NullString
+	err := d.QueryRow(`SELECT p.updated_by FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&by)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return by.String == "system", err
+}
+
 // SeedPromptIfEmpty writes the code-default template as the agent's first prompt
 // version ONLY when it has none yet (current_prompt_id IS NULL). Mirrors
 // SeedTool's first-insert-only philosophy: a user's edited prompt is never

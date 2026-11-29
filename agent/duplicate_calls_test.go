@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
@@ -11,6 +12,20 @@ import (
 )
 
 type countingTool struct{ calls int }
+
+type changingTool struct{ countingTool }
+
+func (t *changingTool) Call(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+	t.calls++
+	return actool.Text(fmt.Sprintf("run-%d", t.calls)), nil
+}
+
+type namedCountingTool struct {
+	countingTool
+	name string
+}
+
+func (t *namedCountingTool) Name() string { return t.name }
 
 func (t *countingTool) Name() string                           { return "probe" }
 func (t *countingTool) Description() string                    { return "probe" }
@@ -71,5 +86,22 @@ func TestDuplicateCallGuardResetsAfterDifferentCall(t *testing.T) {
 	}
 	if base.calls != 4 {
 		t.Fatalf("underlying tool called %d times, want 4", base.calls)
+	}
+}
+
+func TestDuplicateCallGuardAllowsChangedResultsAndPolling(t *testing.T) {
+	changing := &changingTool{}
+	tool := guardDuplicateCalls(changing, &duplicateCallGuard{})
+	for i := 0; i < 4; i++ {
+		if result, err := tool.Call(context.Background(), json.RawMessage(`{"same":true}`), nil); err != nil || result.IsError {
+			t.Fatalf("changed result call %d blocked: %+v %v", i, result, err)
+		}
+	}
+	polling := &namedCountingTool{name: "shell_read"}
+	poll := guardDuplicateCalls(polling, &duplicateCallGuard{})
+	for i := 0; i < 5; i++ {
+		if result, _ := poll.Call(context.Background(), json.RawMessage(`{"session_id":1}`), nil); result.IsError {
+			t.Fatalf("poll %d blocked", i)
+		}
 	}
 }

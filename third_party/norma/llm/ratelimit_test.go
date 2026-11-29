@@ -27,6 +27,11 @@ func TestTokensPerMinuteHonorsCancellation(t *testing.T) {
 	if err := limiter.Wait(ctx, 1); err != context.DeadlineExceeded {
 		t.Fatalf("expected deadline while waiting for exhausted TPM budget, got %v", err)
 	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel2()
+	if err := limiter.Wait(ctx2, 1); err != nil {
+		t.Fatalf("cancelled reservation was not refunded: %v", err)
+	}
 }
 
 func TestEstimateRequestTokensGrowsWithContext(t *testing.T) {

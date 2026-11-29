@@ -35,3 +35,30 @@ func TestBuiltinSearchRejectsEmptyQuery(t *testing.T) {
 		t.Fatal("empty query accepted")
 	}
 }
+
+func TestBuiltinCatalogContainsCoreResearchFamilies(t *testing.T) {
+	catalog, err := Builtin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, digest := catalog.Identity()
+	if version != "2026.11.29-1" || digest == "" {
+		t.Fatalf("catalog identity = %q %q", version, digest)
+	}
+	want := map[string]bool{
+		"WEB-SURFACE-001": false, "WEB-AUTH-001": false, "WEB-AUTHZ-001": false,
+		"WEB-INJECT-001": false, "WEB-FILE-001": false, "WEB-SSRF-001": false,
+		"WEB-BROWSER-001": false, "WEB-LOGIC-001": false,
+		"HOST-ENUM-001": false, "HOST-CREDENTIAL-001": false,
+	}
+	for _, record := range catalog.Records {
+		if _, ok := want[record.ID]; ok {
+			want[record.ID] = true
+		}
+	}
+	for id, present := range want {
+		if !present {
+			t.Errorf("missing catalog record %s", id)
+		}
+	}
+}

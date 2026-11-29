@@ -19,11 +19,12 @@ import (
 // UnlockSkill unlocks a named skill's MCPs — hosts call it to rebuild the unlock set
 // from history on a resumed session (design doc C2).
 type DeferredInfo struct {
-	FindingGuidance string            // derived from the final permitted tools, including DB overrides
-	Deferred        []string          // all MCP tool names (schema withheld)
-	GlobalNames     []string          // MCP names to list in the system-prompt block
-	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP tools
-	UnlockSkill     func(skillName string)
+	FindingGuidance     string            // derived from the final permitted tools, including DB overrides
+	RoutedSkillGuidance string            // intent-matched skill instructions preloaded by the host
+	Deferred            []string          // all MCP tool names (schema withheld)
+	GlobalNames         []string          // MCP names to list in the system-prompt block
+	Unlock              *actool.UnlockSet // shared call-gate; nil when no MCP tools
+	UnlockSkill         func(skillName string)
 }
 
 // ToolAugment, if set, returns the EXTRA tools an agent should see beyond its
@@ -75,13 +76,16 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 // resets the streak, so intentional verification after gathering new evidence
 // is unaffected; only immediate, identical loops are intercepted.
 type duplicateCallGuard struct {
-	mu          sync.Mutex
-	last        [sha256.Size]byte
-	hasLast     bool
-	consecutive int
+	mu              sync.Mutex
+	last            [sha256.Size]byte
+	hasLast         bool
+	consecutive     int
+	lastResult      [sha256.Size]byte
+	hasLastResult   bool
+	unchangedResult int
 }
 
-func (g *duplicateCallGuard) observe(name string, input json.RawMessage) int {
+func (g *duplicateCallGuard) before(name string, input json.RawMessage) (fingerprint [sha256.Size]byte, block bool) {
 	normalized := input
 	var value any
 	if json.Unmarshal(input, &value) == nil {
@@ -89,17 +93,41 @@ func (g *duplicateCallGuard) observe(name string, input json.RawMessage) int {
 			normalized = raw
 		}
 	}
-	fingerprint := sha256.Sum256(append(append([]byte(name), 0), normalized...))
+	fingerprint = sha256.Sum256(append(append([]byte(name), 0), normalized...))
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.hasLast && fingerprint == g.last {
-		g.consecutive++
-	} else {
+	if !g.hasLast || fingerprint != g.last {
 		g.last = fingerprint
 		g.hasLast = true
 		g.consecutive = 1
+		g.hasLastResult = false
+		g.unchangedResult = 0
+		return fingerprint, false
 	}
-	return g.consecutive
+	g.consecutive++
+	return fingerprint, g.consecutive >= 3 && g.unchangedResult >= 2
+}
+
+func (g *duplicateCallGuard) after(fingerprint [sha256.Size]byte, result actool.Result, err error) bool {
+	// Errors are retryable and must never create a permanent duplicate-call fence.
+	if err != nil || result.IsError {
+		return false
+	}
+	raw, _ := json.Marshal(result)
+	sig := sha256.Sum256(raw)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.hasLast || fingerprint != g.last {
+		return false
+	}
+	unchanged := g.hasLastResult && sig == g.lastResult
+	if unchanged {
+		g.unchangedResult++
+	} else {
+		g.unchangedResult = 1
+	}
+	g.lastResult, g.hasLastResult = sig, true
+	return unchanged
 }
 
 func guardDuplicateCalls(t actool.CoreTool, guard *duplicateCallGuard) actool.CoreTool {
@@ -115,13 +143,19 @@ func (d *duplicateGuardedTool) Call(ctx context.Context, in json.RawMessage, tc 
 	if d.guard == nil {
 		return d.CoreTool.Call(ctx, in, tc)
 	}
-	consecutive := d.guard.observe(d.Name(), in)
-	if consecutive >= 3 {
-		return actool.Errorf("duplicate-call prevention: blocked a third consecutive identical " + d.Name() + " call; the prior retry produced no changed plan. Check the control path and existing evidence, then change the tool or arguments before retrying"), nil
+	// Polling and stream-control calls are intentionally repeatable: their state can
+	// change while their arguments remain identical.
+	switch d.Name() {
+	case "shell_read", "shell_send", "Sleep", "get_worker_output", "get_worker_trace":
+		return d.CoreTool.Call(ctx, in, tc)
+	}
+	fingerprint, block := d.guard.before(d.Name(), in)
+	if block {
+		return actool.Errorf("duplicate-call prevention: blocked a third consecutive identical " + d.Name() + " call after two successful calls returned the same result. Reuse the existing result or change the hypothesis/arguments before retrying"), nil
 	}
 	result, err := d.CoreTool.Call(ctx, in, tc)
-	if consecutive == 2 {
-		result.Content = append(result.Content, llm.TextBlock("[Duplicate-call warning] This was the second consecutive identical call. Do not issue it again unchanged; check the control path, use the existing result, or change the hypothesis/arguments."))
+	if d.guard.after(fingerprint, result, err) {
+		result.Content = append(result.Content, llm.TextBlock("[Duplicate-call warning] This successful call returned the same result as the prior identical call. A third unchanged call will be blocked unless this is a polling/stream-control tool."))
 	}
 	return result, err
 }

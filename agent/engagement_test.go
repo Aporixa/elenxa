@@ -31,3 +31,21 @@ func TestEngagementToolAllowsBoundedScanner(t *testing.T) {
 		t.Fatalf("excessive value was not blocked: %s", got)
 	}
 }
+
+func TestLabEngagementPromptRendersUnlimited(t *testing.T) {
+	prompt := engagementPrompt(db.EngagementPolicyForProfile("lab"))
+	if strings.Contains(prompt, "0.00 requests/second") || strings.Contains(prompt, "request cap: 0") {
+		t.Fatalf("lab prompt rendered unlimited values as prohibitions: %s", prompt)
+	}
+	if !strings.Contains(prompt, "permits normal authorized dynamic testing") || strings.Count(prompt, "unlimited") < 4 {
+		t.Fatalf("lab prompt does not explain unlimited semantics: %s", prompt)
+	}
+}
+
+func TestScannerFlagsOmitUnlimitedDimensions(t *testing.T) {
+	p := db.EngagementPolicy{ScannerMaxConcurrency: 3}
+	got := scannerFlags("nmap", p)
+	if strings.Contains(got, "--max-rate 0") || !strings.Contains(got, "--max-parallelism 3") {
+		t.Fatalf("scanner flags=%q", got)
+	}
+}

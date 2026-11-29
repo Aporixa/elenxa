@@ -15,10 +15,11 @@ import (
 // lab runtime plus common optional tools a custom image may add. It never scans
 // arbitrary directories and never installs or executes anything.
 var runtimeCommands = map[string][]string{
-	"core":     {"bash", "curl", "file", "git", "jq", "node", "openssl", "python3", "rg", "unzip", "wget"},
-	"network":  {"dig", "host", "nc", "nmap", "ping", "socat", "telnet", "whois"},
-	"web":      {"chromium", "ffuf", "sqlmap", "whatweb", "xmlstarlet"},
-	"optional": {"gobuster", "hashcat", "hydra", "john", "nikto", "nuclei", "wfuzz"},
+	"core":       {"bash", "curl", "file", "git", "jq", "node", "openssl", "python3", "rg", "unzip", "wget"},
+	"network":    {"dig", "host", "nc", "nmap", "ping", "socat", "telnet", "whois"},
+	"web":        {"chromium", "ffuf", "gobuster", "sqlmap", "whatweb", "wfuzz", "xmlstarlet"},
+	"credential": {"hydra", "john"},
+	"optional":   {"hashcat", "nikto", "nuclei"},
 }
 
 // runtimeInventoryPrompt gives every worker the actual shell inventory without
@@ -42,7 +43,7 @@ func runtimeInventoryPrompt() string {
 	}
 	return "\n\n**Shell runtime inventory (verified for this container)**:\n- Installed: " + strings.Join(found, ", ") +
 		"\n- Not installed: " + strings.Join(missing, ", ") +
-		"\nUse only installed commands. Do not invent JSON wrapper tools such as `parallel`; emit independent normal tool calls together when concurrency is useful."
+		"\nThis is the curated inventory, not a prohibition on every unlisted executable: verify an unlisted command with `command -v` before using it. Do not invent JSON wrapper tools such as `parallel`; emit independent normal tool calls together when concurrency is useful."
 }
 
 func runtimeInventoryTool() actool.CoreTool {
@@ -50,7 +51,7 @@ func runtimeInventoryTool() actool.CoreTool {
 		Name:        "runtime_tool_inventory",
 		Description: "Report which curated shell/security executables are actually installed in this Elenxa runtime. Call this before relying on an unfamiliar command. A missing executable is not a callable JSON tool; choose an installed alternative or report the limitation. Multiple normal tool calls can be emitted together without a `parallel` wrapper.",
 		Schema: obj(map[string]any{
-			"category": map[string]any{"type": "string", "enum": []string{"all", "core", "network", "web", "optional"}, "description": "Inventory category (default all)"},
+			"category": map[string]any{"type": "string", "enum": []string{"all", "core", "network", "web", "credential", "optional"}, "description": "Inventory category (default all)"},
 		}),
 		ReadOnly:   func(json.RawMessage) bool { return true },
 		Concurrent: func(json.RawMessage) bool { return true },

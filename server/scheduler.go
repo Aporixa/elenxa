@@ -307,6 +307,12 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if e.ToolIsErr && e.Tool == "report_finding" {
 			continue
 		}
+		// report_finding intentionally persists repeated observations for the
+		// audit trail, but a duplicate must not launch another report-writing
+		// agent. Tool output is JSON emitted by agent.addFinding.
+		if e.Tool == "report_finding" && strings.Contains(e.ToolOutput, `"deduplicated":true`) {
+			continue
+		}
 		errTag := ""
 		if e.ToolIsErr {
 			errTag = "[error] "

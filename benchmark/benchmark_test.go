@@ -110,6 +110,8 @@ func TestRunnerUsesOracleMetricsAndEgress(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/benchmark/runtime-manifest":
+			fmt.Fprint(w, `{"build_version":"test","prompt_digests":{"planner":"sha256:test"},"enabled_skills":["evidence-verification"],"skill_digests":{"evidence-verification":"sha256:test"},"enabled_tools":["Bash"],"tool_digests":{"Bash":"sha256:test"},"enabled_mcps":["browser"],"mcp_digests":{"browser":"sha256:test"},"knowledge_version":"test","knowledge_digest":"sha256:test","worker_concurrency":1}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/tasks":
 			var body struct {
 				Scope []ScopeSpec `json:"scope"`
@@ -166,5 +168,24 @@ func TestRunnerUsesOracleMetricsAndEgress(t *testing.T) {
 		if !assertion.Passed {
 			t.Errorf("assertion failed: %#v", assertion)
 		}
+	}
+}
+
+func TestRuntimeContractDetectsConfigurationDrift(t *testing.T) {
+	base := &RuntimeContract{
+		Strict: true, BuildVersion: "v1", PromptDigests: map[string]string{"planner": "p1"},
+		EnabledSkills: []string{"evidence-verification"}, SkillDigests: map[string]string{"evidence-verification": "s1"},
+		EnabledTools: []string{"Bash"}, ToolDigests: map[string]string{"Bash": "t1"},
+		EnabledMCPs: []string{"browser"}, MCPDigests: map[string]string{"browser": "m1"},
+		KnowledgeVersion: "k1", KnowledgeDigest: "kd1", WorkerConcurrency: 2,
+	}
+	copyContract := *base
+	copyContract.Strict = false
+	if !runtimeContractsEqual(base, &copyContract) {
+		t.Fatal("strict marker should not itself count as runtime drift")
+	}
+	copyContract.SkillDigests = map[string]string{"evidence-verification": "changed"}
+	if runtimeContractsEqual(base, &copyContract) {
+		t.Fatal("skill content drift was not detected")
 	}
 }

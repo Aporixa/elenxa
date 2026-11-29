@@ -80,6 +80,15 @@ func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, err
 				row[key] = 0
 			}
 		}
+		for key, value := range map[string]any{
+			"canonical_key": "",
+			"evidence_tier": EvidenceTierObserved,
+			"verification":  "",
+		} {
+			if row[key] == nil {
+				row[key] = value
+			}
+		}
 	}
 	return json.Marshal(rows)
 }

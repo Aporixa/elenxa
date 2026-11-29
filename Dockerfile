@@ -54,7 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim-tiny git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
       nodejs openssl file procps socat xmlstarlet \
-      ffuf sqlmap whatweb \
+      ffuf sqlmap whatweb gobuster hydra john wfuzz \
       chromium fonts-liberation libcap2-bin \
     && rm -rf /var/lib/apt/lists/*
 
@@ -67,7 +67,7 @@ RUN python -m pip install --no-cache-dir --disable-pip-version-check \
       -r /tmp/runtime-requirements.txt \
  && rm /tmp/runtime-requirements.txt \
  && python -c "import bs4, lxml, requests" \
- && command -v node ffuf sqlmap whatweb >/dev/null
+ && command -v node ffuf sqlmap whatweb gobuster hydra john wfuzz >/dev/null
 
 # Raw-socket tools as a non-root user:
 #   - ping: Docker sets net.ipv4.ping_group_range so unprivileged ICMP sockets

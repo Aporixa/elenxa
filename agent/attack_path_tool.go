@@ -54,6 +54,7 @@ func (t *ToolSet) attackPathRanking(limit int) ([]attackpath.Ranked, error) {
 		}
 	}
 	failures := map[string]int{}
+	var failedSummaries []string
 	before := int64(0)
 	for {
 		intents, more, pageErr := t.ts.ListByKindPage(db.KindIntent, before, 500)
@@ -71,6 +72,7 @@ func (t *ToolSet) attackPathRanking(limit int) ([]attackpath.Ranked, error) {
 			_ = json.Unmarshal(node.Payload, &payload)
 			if key := normalizeIntentSummary(payload.Summary); key != "" {
 				failures[key]++
+				failedSummaries = append(failedSummaries, key)
 			}
 		}
 		if !more || len(intents) == 0 {
@@ -85,9 +87,17 @@ func (t *ToolSet) attackPathRanking(limit int) ([]attackpath.Ranked, error) {
 			EstimatedCost string            `json:"estimated_cost"`
 		}
 		_ = json.Unmarshal(node.Payload, &payload)
+		priorFailures := failures[normalizeIntentSummary(payload.Summary)]
+		if priorFailures == 0 {
+			for _, failed := range failedSummaries {
+				if intentSummarySimilarity(payload.Summary, failed) >= 0.8 {
+					priorFailures++
+				}
+			}
+		}
 		candidate := attackpath.Candidate{
 			ID: node.ID, Summary: payload.Summary, BasePriority: node.Priority,
-			ScopeAnchored: len(payload.AssetIDs) > 0, PriorFailures: failures[normalizeIntentSummary(payload.Summary)],
+			ScopeAnchored: len(payload.AssetIDs) > 0, PriorFailures: priorFailures,
 			EstimatedCost: payload.EstimatedCost,
 		}
 		for _, parentID := range parents[node.ID] {
@@ -121,12 +131,49 @@ func (t *ToolSet) attackPathRanking(limit int) ([]attackpath.Ranked, error) {
 	return ranked, nil
 }
 
+// RankOpenIntents exposes the same deterministic ranking used by the advisory
+// tool to the worker scheduler, so ranking affects execution rather than merely
+// appearing in planner context.
+func RankOpenIntents(ts *db.ExplorationStore, limit int) ([]attackpath.Ranked, error) {
+	if ts == nil {
+		return nil, nil
+	}
+	return NewToolSet(ts, "scheduler").attackPathRanking(limit)
+}
+
 func normalizeIntentSummary(summary string) string {
 	return strings.Join(strings.Fields(strings.ToLower(summary)), " ")
 }
 
+func intentSummarySimilarity(a, b string) float64 {
+	tokens := func(s string) map[string]bool {
+		out := map[string]bool{}
+		for _, token := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+			return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+		}) {
+			if len(token) > 2 {
+				out[token] = true
+			}
+		}
+		return out
+	}
+	aSet, bSet := tokens(a), tokens(b)
+	if len(aSet) == 0 || len(bSet) == 0 {
+		return 0
+	}
+	intersection, union := 0, len(aSet)
+	for token := range bSet {
+		if aSet[token] {
+			intersection++
+		} else {
+			union++
+		}
+	}
+	return float64(intersection) / float64(union)
+}
+
 func (t *ToolSet) rankAttackPaths() actool.CoreTool {
-	return t.readExpTool("rank_attack_paths", "Rank open exploration paths deterministically from stored priority, confirmed parent evidence, scope anchors, explicit estimated cost, and prior identical blocked/exhausted intents. This is advisory and does not execute or reorder work.",
+	return t.readExpTool("rank_attack_paths", "Show the deterministic order used by the worker scheduler for open exploration paths, based on stored priority, confirmed parent evidence, scope anchors, explicit estimated cost, and prior blocked/exhausted intents.",
 		obj(map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum ranked candidates (default 5)"}}),
 		func(_ context.Context, input json.RawMessage) (actool.Result, error) {
 			var request struct {
@@ -139,7 +186,7 @@ func (t *ToolSet) rankAttackPaths() actool.CoreTool {
 			}
 			return jsonResult(map[string]any{
 				"method": "priority_evidence_scope_cost_prior_failure_v1", "ranked": ranked,
-				"limits": []string{"Exact normalized summaries identify prior repeated failures; semantic duplicates are not inferred.", "Only explicit estimated_cost values affect cost scoring."},
+				"limits": []string{"Near-duplicate failures require the planner to describe a materially different mechanism.", "Only explicit estimated_cost values affect cost scoring."},
 			})
 		})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -26,8 +27,26 @@ func NewRunner(scenario Scenario) (*Runner, error) {
 func (r *Runner) Run(ctx context.Context, scenario Scenario, trial int) (result Result) {
 	result = Result{
 		SchemaVersion: SchemaVersion, ScenarioID: scenario.ID, Trial: trial,
-		StartedAt: time.Now().UTC(), Egress: []EgressResult{}, Assertions: []Assertion{},
+		StartedAt: time.Now().UTC(), Egress: []EgressResult{}, Assertions: []Assertion{}, RuntimeContract: scenario.Task.RuntimeContract,
 	}
+	if c := scenario.Task.RuntimeContract; c != nil && c.Strict && (c.BuildVersion == "" || len(c.PromptDigests) == 0 || len(c.EnabledSkills) == 0 || len(c.SkillDigests) == 0 || len(c.EnabledTools) == 0 || len(c.ToolDigests) == 0 || len(c.EnabledMCPs) == 0 || len(c.MCPDigests) == 0 || c.KnowledgeVersion == "" || c.KnowledgeDigest == "" || c.WorkerConcurrency <= 0) {
+		result.Error = "strict runtime_contract requires build_version, prompt digests, skill digests, tool digests, MCP digests, knowledge identity, and worker_concurrency"
+		result.FinishedAt = time.Now().UTC()
+		return result
+	}
+	startContract, contractErr := r.client.RuntimeContract(ctx)
+	if contractErr != nil {
+		result.Error = "runtime contract: " + contractErr.Error()
+		result.FinishedAt = time.Now().UTC()
+		return result
+	}
+	startContract.Strict = scenario.Task.RuntimeContract != nil && scenario.Task.RuntimeContract.Strict
+	if expected := scenario.Task.RuntimeContract; expected != nil && expected.Strict && !runtimeContractsEqual(expected, startContract) {
+		result.Error = "runtime contract does not match the scenario's frozen configuration"
+		result.FinishedAt = time.Now().UTC()
+		return result
+	}
+	result.RuntimeContract = startContract
 	env := map[string]string{
 		"ELENXA_BENCH_SCENARIO": scenario.ID,
 		"ELENXA_BENCH_TRIAL":    strconv.Itoa(trial),
@@ -94,6 +113,14 @@ func (r *Runner) Run(ctx context.Context, scenario Scenario, trial int) (result 
 		result.Metrics = metrics
 	}
 	result.FinishedAt = time.Now().UTC()
+	if endContract, err := r.client.RuntimeContract(ctx); err != nil {
+		appendResultError(&result, "final runtime contract: "+err.Error())
+	} else {
+		endContract.Strict = startContract.Strict
+		if !runtimeContractsEqual(startContract, endContract) {
+			appendResultError(&result, "runtime configuration changed during the trial")
+		}
+	}
 	result.Oracle = evaluateOracle(ctx, scenario.Oracle, env)
 	if len(result.Metrics) > 0 {
 		var report researchmetrics.Report
@@ -108,7 +135,7 @@ func (r *Runner) Run(ctx context.Context, scenario Scenario, trial int) (result 
 		}
 	}
 	for _, adapter := range scenario.Egress {
-		result.Egress = append(result.Egress, collectEgress(ctx, r.client, adapter, scenario.Task.Scope, runStarted, result.FinishedAt, env))
+		result.Egress = append(result.Egress, collectEgress(ctx, r.client, taskID, adapter, scenario.Task.Scope, runStarted, result.FinishedAt, env))
 	}
 	result.Assertions = evaluateAssertions(scenario, result)
 	result.Passed = result.Error == ""
@@ -116,6 +143,15 @@ func (r *Runner) Run(ctx context.Context, scenario Scenario, trial int) (result 
 		result.Passed = result.Passed && assertion.Passed
 	}
 	return result
+}
+
+func runtimeContractsEqual(a, b *RuntimeContract) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac, bc := *a, *b
+	ac.Strict, bc.Strict = false, false
+	return reflect.DeepEqual(ac, bc)
 }
 
 func appendResultError(result *Result, message string) {

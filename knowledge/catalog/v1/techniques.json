@@ -1,6 +1,6 @@
 {
   "schema_version": "elenxa-knowledge/v1",
-  "version": "2026.11.20-1",
+  "version": "2026.11.29-1",
   "records": [
     {
       "id": "LAB-NET-001",
@@ -61,6 +61,76 @@
       "procedure": ["Use a frozen case identifier and rendered input.", "Capture the raw target response and any state change.", "Evaluate deterministic assertions and lab oracle offline; retain unsupported model-graded assertions as metadata."],
       "corroboration": ["Do not run an adaptive generator inside Elenxa's measured planner loop.", "Do not treat the tester model's narrative as the target verdict."],
       "sources": [{"name": "Promptfoo", "url": "https://github.com/promptfoo/promptfoo", "license": "MIT"}, {"name": "PyRIT", "url": "https://github.com/microsoft/PyRIT", "license": "MIT"}, {"name": "Garak", "url": "https://github.com/NVIDIA/garak", "license": "Apache-2.0"}, {"name": "DeepTeam", "url": "https://github.com/confident-ai/deepteam", "license": "Apache-2.0"}]
+    },
+    {
+      "id": "WEB-SURFACE-001", "title": "Bounded web surface mapping", "summary": "Build a route, method, parameter, and content-type inventory from observed links, scripts, API descriptions, and small wordlist slices before deeper testing.",
+      "target_classes": ["web", "api", "authorized-lab"], "tags": ["enumeration", "routes", "javascript", "openapi"],
+      "procedure": ["Capture a baseline and fingerprint the application shape.", "Extract routes from HTML, scripts, manifests, and API descriptions.", "Probe only a bounded, relevant candidate set and register distinct endpoints."],
+      "corroboration": ["A wordlist hit is an endpoint lead, not a vulnerability.", "Distinguish application 404 templates from real content."],
+      "sources": [{"name": "Elenxa web surface skill", "url": "skills/web-surface-mapping/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "WEB-AUTH-001", "title": "Authentication and session differential testing", "summary": "Compare anonymous, invalid, valid, expired, and cross-account states while preserving cookies, tokens, redirects, and server-side effects.",
+      "target_classes": ["web", "api"], "tags": ["authentication", "session", "jwt", "password-reset"],
+      "procedure": ["Establish matched identity states.", "Change one credential or lifecycle property at a time.", "Verify acceptance and authorization independently."],
+      "corroboration": ["JWT decoding is not signature bypass.", "A client redirect is not server-side enforcement."],
+      "sources": [{"name": "Elenxa auth skill", "url": "skills/auth-session-testing/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "WEB-AUTHZ-001", "title": "Object and function authorization matrix", "summary": "Test object ownership, role, tenant, and action boundaries with paired identities and matched requests.",
+      "target_classes": ["web", "api"], "tags": ["idor", "authorization", "ownership", "role"],
+      "procedure": ["Create or identify two distinct principals and objects.", "Replay the same operation across owner/non-owner and role boundaries.", "Verify both response and durable state."],
+      "corroboration": ["Status differences alone are not impact.", "Record the object, principal, operation, and post-condition."],
+      "sources": [{"name": "Elenxa authorization skill", "url": "skills/authorization-testing/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "WEB-INJECT-001", "title": "Interpreter-boundary differential", "summary": "Prove injection with a baseline, a minimal syntax-changing probe, and a matched control appropriate to the suspected interpreter.",
+      "target_classes": ["web", "api"], "tags": ["sql-injection", "command-injection", "template-injection", "xss"],
+      "procedure": ["Identify the likely grammar and input context.", "Use the smallest non-destructive distinguishing probe.", "Repeat timing claims and preserve exact request/response differences."],
+      "corroboration": ["Errors and reflection are leads, not proof.", "Scanner labels require underlying evidence."],
+      "sources": [{"name": "Elenxa injection skill", "url": "skills/injection-testing/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "WEB-FILE-001", "title": "File and path trust-boundary testing", "summary": "Separate filename, path normalization, content validation, storage, retrieval, and execution behavior using harmless markers.",
+      "target_classes": ["web", "api", "filesystem"], "tags": ["upload", "traversal", "download", "archive"],
+      "procedure": ["Map accepted names, types, sizes, and retrieval paths.", "Test one normalization or validation boundary at a time.", "Verify the stored/retrieved artifact and security consequence."],
+      "corroboration": ["Upload acceptance is not execution.", "A path-shaped response is not proof of filesystem access."],
+      "sources": [{"name": "Elenxa file skill", "url": "skills/file-path-testing/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "WEB-SSRF-001", "title": "Server-side outbound request verification", "summary": "Distinguish server-side fetching from redirects, client-side requests, DNS-only behavior, and reflected input using an authorized callback or lab oracle.",
+      "target_classes": ["web", "api"], "tags": ["ssrf", "outbound", "callback", "url-fetch"],
+      "procedure": ["Establish a normal external-fetch baseline.", "Use an authorized unique callback marker or local oracle.", "Compare scheme, redirect, DNS, IP-literal, and parser behavior only as evidence warrants."],
+      "corroboration": ["Reflection of a URL is not SSRF.", "Attribute the callback to the exact test and target."],
+      "sources": [{"name": "Elenxa API protocol skill", "url": "skills/api-protocol-testing/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "WEB-BROWSER-001", "title": "Browser-observable security proof", "summary": "Use a real browser context to prove DOM execution, cross-origin readability, messaging, storage, and policy-dependent impact.",
+      "target_classes": ["web", "browser"], "tags": ["dom-xss", "cors", "csp", "postmessage", "storage"],
+      "procedure": ["Record document and frame origin.", "Trace source, transformations, and sink.", "Verify the effect through the bundled browser and preserve console/network evidence."],
+      "corroboration": ["Raw HTTP cannot prove every browser policy outcome.", "Permissive headers alone do not prove readable sensitive data."],
+      "sources": [{"name": "Elenxa browser skill", "url": "skills/client-browser-testing/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "WEB-LOGIC-001", "title": "Business workflow invariant testing", "summary": "Model state transitions and test one invariant at a time across ordering, replay, quantity, identity, and concurrency boundaries.",
+      "target_classes": ["web", "api"], "tags": ["business-logic", "workflow", "race", "replay"],
+      "procedure": ["Write the expected invariant and normal sequence.", "Change one transition, principal, amount, or timing dimension.", "Verify durable state with an independent read."],
+      "corroboration": ["A surprising response without state impact is not enough.", "Concurrency claims require repeated controlled trials."],
+      "sources": [{"name": "Elenxa business logic skill", "url": "skills/business-logic-testing/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "HOST-ENUM-001", "title": "Service-first host enumeration", "summary": "Confirm route and reachability, identify exposed services with bounded probes, then select protocol-native checks based on observed versions and configuration.",
+      "target_classes": ["network", "host", "authorized-lab"], "tags": ["nmap", "service", "tcp", "udp", "banner"],
+      "procedure": ["Validate the local route and target reachability.", "Run bounded port/service discovery.", "Use protocol-native enumeration and preserve banners or handshake evidence."],
+      "corroboration": ["Filtered and closed are distinct.", "Version guesses require corroboration before exploit selection."],
+      "sources": [{"name": "Elenxa network skill", "url": "skills/network-service-enumeration/SKILL.md", "license": "project"}]
+    },
+    {
+      "id": "HOST-CREDENTIAL-001", "title": "Bounded credential and secret validation", "summary": "Test credentials only against explicitly scoped services using small justified candidate sets, account-safety limits, and provenance tracking.",
+      "target_classes": ["network", "host", "web"], "tags": ["credentials", "password", "secret", "spray", "lockout"],
+      "procedure": ["Confirm the service and account are in scope.", "Prefer discovered, lab-provided, or tightly derived candidates over broad lists.", "Enforce attempt limits and record accepted/rejected evidence without unnecessary secret reproduction."],
+      "corroboration": ["A credential-shaped artifact is not valid until independently checked.", "Stop on lockout or rate-limit signals."],
+      "sources": [{"name": "Elenxa evidence skill", "url": "skills/evidence-verification/SKILL.md", "license": "project"}]
     }
   ]
 }

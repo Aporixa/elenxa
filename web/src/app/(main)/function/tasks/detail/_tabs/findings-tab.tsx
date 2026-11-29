@@ -70,11 +70,19 @@ function Row({
                   Source #{f.source_task_id} · read-only
                 </Badge>
               )}
+              {f.duplicate_of_finding_id && (
+                <Badge variant="secondary" className="shrink-0">
+                  Observation of #{f.duplicate_of_finding_id}
+                </Badge>
+              )}
             </div>
             <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
           </div>
         </button>
-        <Badge variant="outline">Traffic evidence: {f.traffic_count ?? 0}</Badge>
+        <Badge variant="outline">
+          Evidence: {f.evidence_tier === "recorded_traffic" ? "recorded traffic" : (f.evidence_tier ?? "observed")}
+        </Badge>
+        {(f.observation_count ?? 1) > 1 && <Badge variant="outline">Observations: {f.observation_count}</Badge>}
         {f.assets && f.assets.length > 0 && (
           <div className="hidden shrink-0 flex-wrap justify-end gap-1 sm:flex">
             {f.assets.slice(0, 2).map((a) => (
@@ -215,7 +223,9 @@ export function FindingsTab({ taskId }: { taskId: string }) {
           <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
         ))}
         {items.length === 0 && (
-          <p className="px-4 py-8 text-center text-sm text-muted-foreground">No confirmed findings for this task or its directly linked tasks.</p>
+          <p className="px-4 py-8 text-center text-sm text-muted-foreground">
+            No confirmed findings for this task or its directly linked tasks.
+          </p>
         )}
       </CardContent>
     </Card>

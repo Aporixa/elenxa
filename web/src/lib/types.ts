@@ -36,7 +36,15 @@ export interface Task {
   queued?: boolean;
   active?: boolean;
   in_flight?: number;
-  findings?: { critical: number; high: number; medium: number; low: number }; // recorded finding counts (by severity bucket)
+  findings?: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    observed?: number;
+    deduplicated?: number;
+    strong_evidence?: number;
+  }; // canonical severity counts plus raw observations and strong-evidence totals
   last_activity?: string;
   stalled?: boolean;
   goals_total?: number;
@@ -507,6 +515,11 @@ export interface Finding {
   evidence_version?: number;
   report_evidence_version?: number;
   report_stale?: boolean;
+  canonical_key?: string;
+  duplicate_of_finding_id?: string;
+  evidence_tier?: "observed" | "reproduced" | "recorded_traffic";
+  verification?: string;
+  observation_count?: number;
   id: string;
   finding_id?: string; // row id in the standalone findings table, the handle for status updates (may be missing on older in-task nodes)
   vulnclass: string;

@@ -417,6 +417,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
+  const canonicalFindings = taskFindings.filter((f) => !f.duplicate_of_finding_id);
+  const strongEvidenceFindings = canonicalFindings.filter(
+    (f) => f.evidence_tier === "reproduced" || f.evidence_tier === "recorded_traffic",
+  );
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   // Token totals (across all models), for the card header summary.
   const tokenTotals = modelTokens.reduce(
@@ -966,20 +970,22 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">Confirmed vulns</div>
+              <div className="text-2xl font-semibold tabular-nums text-red-600">{canonicalFindings.length}</div>
+              <div className="text-xs text-muted-foreground">Deduplicated vulns</div>
+            </div>
+            <div>
+              <div className="text-2xl font-semibold tabular-nums text-amber-600">{taskFindings.length}</div>
+              <div className="text-xs text-muted-foreground">Observed findings</div>
+            </div>
+            <div>
+              <div className="text-2xl font-semibold tabular-nums text-emerald-600">
+                {strongEvidenceFindings.length}
+              </div>
+              <div className="text-xs text-muted-foreground">Strong evidence</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
               <div className="text-xs text-muted-foreground">Running</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
-              <div className="text-xs text-muted-foreground">Frontier unclaimed</div>
-            </div>
-            <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
-              <div className="text-xs text-muted-foreground">Blocked intents</div>
             </div>
           </CardContent>
         </Card>
@@ -991,13 +997,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
-            {taskFindings.slice(0, 6).map((f) => (
+            {canonicalFindings.slice(0, 6).map((f) => (
               <div key={f.id} className="flex items-center gap-2 text-sm">
                 <StatusBadge domain="severity" value={f.severity} dot />
                 <span className="min-w-0 flex-1 truncate">{f.summary}</span>
               </div>
             ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">No findings yet</p>}
+            {canonicalFindings.length === 0 && <p className="text-sm text-muted-foreground">No findings yet</p>}
           </CardContent>
         </Card>
       </div>
@@ -1045,8 +1051,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
         <StatCard label="Unclaimed intents" value={open.length} icon={ShieldCheckIcon} sub="Open in frontier" />
-        <StatCard label="Confirmed findings" value={taskFindings.length} icon={BugIcon} sub="This task" />
-        <StatCard label="Total intents" value={intents.length} icon={AlertTriangleIcon} sub="All intents in this task" />
+        <StatCard
+          label="Deduplicated vulns"
+          value={canonicalFindings.length}
+          icon={BugIcon}
+          sub={`${taskFindings.length} observations`}
+        />
+        <StatCard
+          label="Total intents"
+          value={intents.length}
+          icon={AlertTriangleIcon}
+          sub="All intents in this task"
+        />
       </div>
     </div>
   );

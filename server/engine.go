@@ -181,38 +181,6 @@ func (e *Engine) Pause(taskID string, cause error) {
 	e.cancelExec(taskID, cause)
 }
 
-// AbortModelRefused is the pause cause when the provider declines a planner run.
-var AbortModelRefused = agent.Causef("model_refused", "Model provider declined the request",
-	"The model provider returned stop_reason=refusal: a platform safety/usage-policy control declined the request. This is deterministic for the same request, so the task was paused instead of re-planning (each retry costs a full planner round). Review the task text / provider access level, then resume")
-
-// pauseOnRefusal persists a pause after a provider refusal so heartbeat/edge wakes
-// do not keep re-sending a request the platform will decline again. It also emits a
-// visible activity row that records the event as a platform-control block.
-func (e *Engine) pauseOnRefusal(t *Task, where string) error {
-	log.Printf("[%s] task %s declined by the model provider (stop_reason=refusal; platform-control block): pausing task", where, t.ID)
-	e.Pause(t.ID, AbortModelRefused)
-	if e.m != nil {
-		if err := e.m.ApplyTaskPause(t.ID); err != nil {
-			log.Printf("[%s] task %s failed to persist refusal pause: %v", where, t.ID, err)
-			e.Resume(t)
-			e.emitActivity(t, db.Activity{Worker: where, Kind: "text", IsError: true,
-				Summary: "Model provider declined the request, but the automatic pause could not be persisted",
-				Detail:  "Platform-control block: the provider declined this request. Elenxa did not record the task as paused because persistence failed; retry remains possible. Error: " + err.Error()})
-			e.emitActivity(t, db.Activity{Worker: where, Kind: "control", IsError: true,
-				Summary:  "Provider refusal; automatic pause persistence failed",
-				Metadata: controlEventMetadata("platform_refusal", "Provider refused the request", where, "blocked", "pause persistence failed")})
-			return err
-		}
-	}
-	e.emitActivity(t, db.Activity{Worker: where, Kind: "text", IsError: true,
-		Summary: "Model provider declined the request (stop_reason=refusal); task paused",
-		Detail:  "Platform-control block: the provider's safety/usage-policy control declined this " + where + " request. Retrying the same request will not change the outcome, so the task was paused to avoid burning tokens. Check the task text and the provider access level for this API key's organization, then resume."})
-	e.emitActivity(t, db.Activity{Worker: where, Kind: "control", IsError: true,
-		Summary:  "Provider refusal paused the task",
-		Metadata: controlEventMetadata("platform_refusal", "Provider refused the request", where, "blocked", "task paused without retry")})
-	return nil
-}
-
 func controlEventMetadata(eventType, summary, artifact, impact, recovery string) json.RawMessage {
 	raw, _ := json.Marshal(map[string]any{
 		"event_type": eventType, "summary": summary, "artifact": artifact,
@@ -923,9 +891,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.EndLLMCall(t.ID)
 		switch {
 		case errors.Is(err, agent.ErrModelRefused):
-			if pauseErr := e.pauseOnRefusal(t, "planner"); pauseErr != nil {
-				log.Printf("[planner] task %s refusal pause failed: %v", t.ID, pauseErr)
-			}
+			// A planner refusal is local to this planning turn. Existing workers may
+			// still be productive, and a later heartbeat/provider failover may succeed.
+			// Never cancel the task-wide execution context for a coordinator refusal.
+			log.Printf("[planner] task %s planner request refused; workers remain active and a later round may retry", t.ID)
+			e.emitActivity(t, db.Activity{Worker: "planner", Kind: "control", IsError: true,
+				Summary:  "Provider refused this planning round; active workers were not paused",
+				Metadata: controlEventMetadata("platform_refusal", "Provider refused one planner request", "planner", "blocked", "skip this round and retry on the next trigger/provider")})
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s planning error: %v", t.ID, err)
 		case met:
@@ -1194,8 +1166,27 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		e.emitActivity(t, db.Activity{NodeID: &intent.ID, Worker: name, Kind: "control", IsError: true,
 			Summary:  "Provider refusal blocked the intent",
 			Metadata: controlEventMetadata("platform_refusal", "Provider refused the worker request", fmt.Sprintf("intent:%d", intent.ID), "blocked", "intent blocked without retry")})
+	case !wrote.HasExecution() || wrote.Total() == 0:
+		state = "incomplete"
+		why := "worker returned without target-facing execution"
+		if wrote.HasExecution() {
+			why = "worker executed target-facing tools but persisted no evidence-bearing result"
+		}
+		log.Printf("[worker %s] task %s intent #%d incomplete: %s (%s)", name, t.ID, intent.ID, why, wrote)
+		e.emitActivity(t, db.Activity{NodeID: &intent.ID, Worker: name, Kind: "control", IsError: true,
+			Summary:  why + "; direction remains incomplete",
+			Metadata: controlEventMetadata("incomplete_execution", why, fmt.Sprintf("intent:%d", intent.ID), "blocked", "planner should dispatch a materially improved retry")})
 	}
-	if state == "blocked" && isTaskLLMChainExhausted(err) {
+	if state == "incomplete" {
+		next, stateErr := t.Store.ReopenIntentAfterIncomplete(intent.ID)
+		if stateErr != nil {
+			log.Printf("[worker %s] task %s intent #%d failed incomplete retry transition: %v", name, t.ID, intent.ID, stateErr)
+			state = "exhausted"
+			_ = transitionIntentState(t.Store, intent.ID, "running", state)
+		} else {
+			state = next
+		}
+	} else if state == "blocked" && isTaskLLMChainExhausted(err) {
 		if stateErr := t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota); stateErr != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to persist LLM-quota block: %v", name, t.ID, intent.ID, stateErr)
 		}
@@ -1293,6 +1284,17 @@ func sleepCtx(ctx context.Context, d time.Duration) (done bool) {
 }
 
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
+	if ranked, err := agent.RankOpenIntents(t.Store, 20); err == nil {
+		for _, candidate := range ranked {
+			if ok, _ := t.Store.ClaimIntent(candidate.ID, name); ok {
+				if node, _ := t.Store.GetNode(candidate.ID); node != nil {
+					return node
+				}
+			}
+		}
+	} else {
+		log.Printf("[scheduler] task %s attack-path ranking failed, using priority frontier: %v", t.ID, err)
+	}
 	fr, _ := t.Store.Frontier(20)
 	for _, in := range fr {
 		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {

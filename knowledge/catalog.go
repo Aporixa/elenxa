@@ -62,6 +62,10 @@ type Result struct {
 	Truncated     bool    `json:"truncated"`
 }
 
+// Identity returns the immutable version and content digest used by benchmark
+// manifests without requiring a synthetic search query.
+func (c Catalog) Identity() (version, digest string) { return c.Version, c.digest }
+
 var (
 	builtinOnce sync.Once
 	builtin     Catalog
